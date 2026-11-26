@@ -201,7 +201,7 @@
     }
 
     .summary-chip {
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 550;
       color: var(--text-secondary);
       background: var(--seg-bg);
@@ -439,7 +439,7 @@
     }
 
     .section-count {
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 500;
       color: var(--text-tertiary);
       font-variant-numeric: tabular-nums;
@@ -451,7 +451,7 @@
       box-shadow: var(--specular), var(--card-shadow);
       color: var(--text);
       font-family: inherit;
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 550;
       padding: 2.5px 9px;
       border-radius: 999px;
@@ -485,7 +485,7 @@
       column-gap: 8px;
       row-gap: 5px;
       padding: 7px 12px 4px;
-      font-size: 9.5px;
+      font-size: 11px;
       font-weight: 600;
       letter-spacing: 0.04em;
       text-transform: uppercase;
@@ -566,7 +566,7 @@
     }
 
     .tag {
-      font-size: 9px;
+      font-size: 11px;
       font-weight: 600;
       letter-spacing: 0.01em;
       padding: 1px 5px;
@@ -591,7 +591,7 @@
     }
 
     .acct-sub {
-      font-size: 10.2px;
+      font-size: 11px;
       color: var(--text-tertiary);
       white-space: nowrap;
       overflow: hidden;
@@ -614,12 +614,12 @@
       background: var(--surface-elevated);
       color: var(--text);
       font-family: inherit;
-      font-size: 9.5px;
+      font-size: 11px;
       font-weight: 600;
       padding: 1px 7px;
       border-radius: 999px;
       cursor: pointer;
-      height: 17px;
+      min-height: 20px;
       display: inline-flex;
       align-items: center;
       transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
@@ -635,7 +635,7 @@
       background: transparent;
       color: var(--text-tertiary);
       font-family: inherit;
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 600;
       padding: 0 4px;
       height: 17px;
@@ -674,10 +674,10 @@
 
     .meter-label-inline {
       display: none;
-      font-size: 9.5px;
+      font-size: 11px;
       font-weight: 600;
       color: var(--text-tertiary);
-      margin-right: 4px;
+      overflow-wrap: anywhere;
     }
 
     .pct-group {
@@ -698,7 +698,7 @@
     .pct.na { color: var(--text-tertiary); font-weight: 500; }
 
     .reset {
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 450;
       color: var(--text-tertiary);
       font-variant-numeric: tabular-nums;
@@ -732,7 +732,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 7px 12px;
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--text-tertiary);
       cursor: pointer;
       transition: background-color 140ms ease, color 140ms ease;
@@ -781,7 +781,7 @@
     .login-banner-desc {
       color: var(--text-secondary);
       line-height: 1.4;
-      font-size: 10.8px;
+      font-size: 11px;
     }
     .login-banner-actions {
       display: flex;
@@ -791,7 +791,7 @@
     }
     .login-btn {
       font-family: inherit;
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 600;
       padding: 4.5px 10px;
       border-radius: 8px;
@@ -828,7 +828,7 @@
       padding: 8px 13px 10px;
       border-top: 1px solid var(--divider);
       background: var(--bg-chrome);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--text-secondary);
       gap: 10px;
       flex-shrink: 0;
@@ -856,7 +856,7 @@
     }
 
     .updated-at {
-      font-size: 10px;
+      font-size: 11px;
       color: var(--text-tertiary);
       font-variant-numeric: tabular-nums;
       flex-shrink: 0;
@@ -921,6 +921,10 @@
       }
       .meter-label-inline {
         display: inline;
+      }
+      .pct-group {
+        flex-wrap: wrap;
+        column-gap: 4px;
       }
       .row-actions {
         display: inline-flex;
