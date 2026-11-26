@@ -26,7 +26,7 @@ Crie `%USERPROFILE%\.ai-quota-widget\config.json` e inclua em `enabled_providers
 | ID | Integração | Pré-requisito |
 | --- | --- | --- |
 | `codex` | ChatGPT / Codex, com vários perfis simultâneos | Codex CLI com login por conta ChatGPT e credencial armazenada em arquivo. O widget também detecta perfis Codex do T3 Code. |
-| `antigravity` | Google AI Pro via Antigravity | Perfis Antigravity autenticados no T3 Code. O semanal do Gemini aparece quando a fonte retorna uma cota para essa família. |
+| `antigravity` | Gemini AI Pro via Antigravity | Perfis Antigravity autenticados no T3 Code. O semanal do Gemini aparece quando a fonte retorna uma cota para essa família. |
 | `claude` | Claude Code | Login local do Claude Code com credenciais OAuth em arquivo. |
 | `opencode` | OpenCode Go | Conta Go configurada no OpenCode, com credencial disponível no banco local. |
 
