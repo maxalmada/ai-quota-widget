@@ -1,0 +1,1591 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Quotas</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+      /* macOS Graphite Dark */
+      --bg: #111113;
+      --bg-chrome: rgba(24, 24, 27, 0.92);
+      --surface: #18181b;
+      --surface-elevated: #222226;
+      --surface-hover: rgba(255, 255, 255, 0.045);
+      --surface-press: rgba(255, 255, 255, 0.08);
+      --border: rgba(255, 255, 255, 0.075);
+      --border-strong: rgba(255, 255, 255, 0.13);
+      --divider: rgba(255, 255, 255, 0.055);
+      --specular: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+      --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+
+      --text: #f4f4f5;
+      --text-secondary: #a1a1aa;
+      --text-tertiary: #6e6e77;
+
+      --track: rgba(255, 255, 255, 0.085);
+      --ok: #30d158;
+      --ok-grad: linear-gradient(90deg, #28c750, #4ade80);
+      --ok-soft: rgba(48, 209, 88, 0.14);
+      --ok-text: #4ade80;
+
+      --warn: #ff9f0a;
+      --warn-grad: linear-gradient(90deg, #f59e0b, #fbbf24);
+      --warn-soft: rgba(255, 159, 10, 0.15);
+      --warn-text: #fbbf24;
+
+      --crit: #ff453a;
+      --crit-grad: linear-gradient(90deg, #ef4444, #fb7185);
+      --crit-soft: rgba(255, 69, 58, 0.15);
+      --crit-text: #ff6961;
+
+      --accent: #0a84ff;
+      --accent-soft: rgba(10, 132, 255, 0.16);
+      --accent-codex: #30d158;
+      --accent-ag: #0a84ff;
+      --accent-claude: #ff9f0a;
+      --accent-opencode: #38bdf8;
+
+      --seg-bg: rgba(255, 255, 255, 0.055);
+      --seg-active: #27272c;
+      --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+      --toast-bg: rgba(28, 28, 32, 0.94);
+      --toast-text: #f4f4f5;
+      --toast-border: rgba(255, 255, 255, 0.12);
+    }
+
+    [data-theme="light"] {
+      /* macOS Clean Paper Light */
+      --bg: #f5f5f7;
+      --bg-chrome: rgba(245, 245, 247, 0.92);
+      --surface: #ffffff;
+      --surface-elevated: #ffffff;
+      --surface-hover: rgba(0, 0, 0, 0.032);
+      --surface-press: rgba(0, 0, 0, 0.06);
+      --border: rgba(0, 0, 0, 0.065);
+      --border-strong: rgba(0, 0, 0, 0.12);
+      --divider: rgba(0, 0, 0, 0.055);
+      --specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.025);
+
+      --text: #1d1d1f;
+      --text-secondary: #6e6e73;
+      --text-tertiary: #98989f;
+
+      --track: rgba(0, 0, 0, 0.075);
+      --ok: #1a9e44;
+      --ok-grad: linear-gradient(90deg, #16a34a, #22c55e);
+      --ok-soft: rgba(22, 163, 74, 0.11);
+      --ok-text: #15803d;
+
+      --warn: #c87600;
+      --warn-grad: linear-gradient(90deg, #d97706, #f59e0b);
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --warn-text: #b45309;
+
+      --crit: #d92d20;
+      --crit-grad: linear-gradient(90deg, #dc2626, #ef4444);
+      --crit-soft: rgba(220, 38, 38, 0.1);
+      --crit-text: #b91c1c;
+
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.12);
+      --accent-codex: #16a34a;
+      --accent-ag: #0071e3;
+      --accent-claude: #d97706;
+      --accent-opencode: #0284c7;
+
+      --seg-bg: rgba(0, 0, 0, 0.055);
+      --seg-active: #ffffff;
+      --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+
+      --toast-bg: rgba(29, 29, 31, 0.92);
+      --toast-text: #ffffff;
+      --toast-border: rgba(255, 255, 255, 0.08);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+      font-size: 12px;
+      line-height: 1.35;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100%;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    /* ================= HEADER (macOS Titlebar) ================= */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 13px 9px;
+      background: var(--bg-chrome);
+      gap: 8px;
+      flex-shrink: 0;
+      cursor: grab;
+    }
+    .header:active { cursor: grabbing; }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .app-mark {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--specular), var(--card-shadow);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      position: relative;
+    }
+    .ui-icon { width: 16px; height: 16px; vertical-align: middle; }
+    #remove-account .ui-icon { margin-right: 6px; }
+    .app-mark svg {
+      color: var(--accent);
+      width: 16px;
+      height: 16px;
+    }
+    .app-mark.loading::after {
+      content: '';
+      position: absolute;
+      inset: -2px;
+      border-radius: 7px;
+      border: 1.5px solid var(--accent);
+      opacity: 0.55;
+      animation: pulse-ring 1.1s ease-out infinite;
+    }
+    @keyframes pulse-ring {
+      0% { transform: scale(0.95); opacity: 0.7; }
+      100% { transform: scale(1.18); opacity: 0; }
+    }
+
+    .title {
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .summary-chip {
+      font-size: 10.5px;
+      font-weight: 550;
+      color: var(--text-secondary);
+      background: var(--seg-bg);
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .icon-btn:hover {
+        background: var(--surface-hover);
+        color: var(--text);
+      }
+    }
+    .icon-btn:active {
+      background: var(--surface-press);
+      transform: scale(0.93);
+    }
+    .icon-btn.active {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .icon-btn svg {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.7;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .icon-btn.spinning svg {
+      animation: spin 0.75s linear infinite;
+    }
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    /* ================= SEGMENTED CONTROL (macOS Filter) ================= */
+    .seg-wrap {
+      padding: 0 13px 9px;
+      flex-shrink: 0;
+    }
+
+    .segmented {
+      display: grid;
+      grid-auto-columns: minmax(0, 1fr);
+      grid-auto-flow: column;
+      gap: 2px;
+      padding: 2.5px;
+      border-radius: 9px;
+      background: var(--seg-bg);
+      border: 1px solid var(--border);
+    }
+
+    .provider-select {
+      width: 100%;
+      padding: 5px 8px;
+      font: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+    }
+
+    .segmented[hidden], .provider-select[hidden] { display: none; }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 2px;
+      border-radius: 6.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: background-color 160ms ease, color 160ms ease, transform 140ms var(--ease-out), box-shadow 160ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .seg-btn:hover:not(.active) {
+        color: var(--text);
+      }
+    }
+    .seg-btn:active {
+      transform: scale(0.97);
+    }
+    .seg-btn.active {
+      background: var(--seg-active);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: var(--seg-shadow);
+    }
+
+    /* ================= COMPACT CAPSULE MODE ================= */
+    body.compact .expanded-only { display: none !important; }
+    body:not(.compact) .compact-only { display: none !important; }
+
+    .compact-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px;
+      height: 100%;
+      gap: 6px;
+      background: var(--bg);
+      cursor: grab;
+    }
+    .compact-bar:active { cursor: grabbing; }
+
+    .compact-pills {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .c-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 1;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--specular), var(--card-shadow);
+      font-size: 11px;
+      font-weight: 550;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .c-pill:active { transform: scale(0.96); }
+    .c-pill .provider-glyph, .c-pill .provider-glyph svg { width: 12px; height: 12px; }
+    .c-val {
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    /* ================= MAIN SCROLLABLE PANEL (Container Responsive) ================= */
+    .content {
+      flex: 1;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 2px 13px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      container-type: inline-size;
+      container-name: panel;
+    }
+
+    .content::-webkit-scrollbar { width: 5px; }
+    .content::-webkit-scrollbar-track { background: transparent; }
+    .content::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 999px;
+    }
+
+    /* ================= macOS INSET GROUPED SECTION ================= */
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+      min-height: 20px;
+      gap: 8px;
+    }
+
+    .section-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .provider-glyph {
+      width: 14px;
+      height: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .provider-glyph svg {
+      width: 13px;
+      height: 13px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .section-count {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pill-action {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      box-shadow: var(--specular), var(--card-shadow);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 550;
+      padding: 2.5px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms var(--ease-out);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .pill-action:hover {
+        background: var(--surface-elevated);
+        border-color: var(--accent-codex);
+      }
+    }
+    .pill-action:active { transform: scale(0.95); }
+    .pill-action:disabled { opacity: 0.55; cursor: wait; }
+
+    /* Inset Card */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      box-shadow: var(--specular), var(--card-shadow);
+      overflow: hidden;
+    }
+
+    .col-labels {
+      display: grid;
+      grid-template-columns: minmax(128px, 1.55fr) minmax(0, 1fr) minmax(0, 1fr) 20px;
+      column-gap: 8px;
+      row-gap: 5px;
+      padding: 7px 12px 4px;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-tertiary);
+    }
+
+    /* ================= ACCOUNT ROW ================= */
+    .row {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(128px, 1.55fr) minmax(0, 1fr) minmax(0, 1fr) 20px;
+      column-gap: 8px;
+      row-gap: 5px;
+      align-items: center;
+      padding: 8px 12px;
+      transition: background-color 140ms ease;
+    }
+    .row + .row::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 12px;
+      right: 12px;
+      height: 1px;
+      background: var(--divider);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .row:hover {
+        background: var(--surface-hover);
+      }
+    }
+    .row.stale {
+      opacity: 0.76;
+    }
+
+    .acct-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 2px;
+    }
+
+    .acct-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--text-tertiary);
+      opacity: 0.4;
+    }
+    .status-dot.active {
+      background: var(--ok);
+      opacity: 1;
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+    .status-dot.stale {
+      background: var(--warn);
+      opacity: 1;
+      box-shadow: 0 0 0 3px var(--warn-soft);
+    }
+
+    .acct-name {
+      font-weight: 600;
+      font-size: 12.2px;
+      letter-spacing: -0.015em;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: text;
+    }
+
+    .tag {
+      font-size: 9px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      padding: 1px 5px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .tag.active {
+      background: var(--ok-soft);
+      color: var(--ok-text);
+    }
+    .tag.stale {
+      background: var(--warn-soft);
+      color: var(--warn-text);
+    }
+
+    .acct-sub-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      padding-left: 12px;
+    }
+
+    .acct-sub {
+      font-size: 10.2px;
+      color: var(--text-tertiary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .row-actions {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .row:hover .row-actions,
+    .row:focus-within .row-actions {
+      display: inline-flex;
+    }
+
+    .row-pill-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elevated);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      cursor: pointer;
+      height: 17px;
+      display: inline-flex;
+      align-items: center;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .row-pill-btn:hover {
+      border-color: var(--accent-codex);
+      color: var(--ok-text);
+    }
+    .row-pill-btn:active { transform: scale(0.94); }
+
+    .row-del-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-tertiary);
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 4px;
+      height: 17px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      transition: color 140ms ease, background-color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .row-del-btn:hover {
+      color: var(--crit-text);
+      background: var(--crit-soft);
+    }
+    .row-del-btn.confirm {
+      color: var(--crit-text);
+      background: var(--crit-soft);
+      padding: 0 6px;
+    }
+    .row-del-btn:active { transform: scale(0.94); }
+
+    /* ================= QUOTA METERS ================= */
+    .meter {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .meter-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .meter-label-inline {
+      display: none;
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--text-tertiary);
+      margin-right: 4px;
+    }
+
+    .pct-group {
+      display: inline-flex;
+      align-items: baseline;
+      min-width: 0;
+    }
+
+    .pct {
+      font-size: 11.8px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+    .pct.ok { color: var(--ok-text); }
+    .pct.warn { color: var(--warn-text); }
+    .pct.crit { color: var(--crit-text); }
+    .pct.na { color: var(--text-tertiary); font-weight: 500; }
+
+    .reset {
+      font-size: 10px;
+      font-weight: 450;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 320ms var(--ease-out);
+    }
+    .bar-fill.ok { background: var(--ok-grad); }
+    .bar-fill.warn { background: var(--warn-grad); }
+    .bar-fill.crit { background: var(--crit-grad); }
+    .bar-fill.na { background: var(--text-tertiary); opacity: 0.25; }
+
+    /* Subtle footer slot inside card when missing accounts */
+    .card-add-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 12px;
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+    .card-add-row::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 12px;
+      right: 12px;
+      height: 1px;
+      background: var(--divider);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .card-add-row:hover {
+        background: var(--surface-hover);
+        color: var(--text-secondary);
+      }
+    }
+
+    /* ================= INLINE OAUTH BANNER ================= */
+    .login-banner {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid rgba(48, 209, 88, 0.35);
+      box-shadow: var(--specular), var(--card-shadow);
+      font-size: 11px;
+      animation: popIn 180ms var(--ease-out);
+    }
+    @keyframes popIn {
+      from { opacity: 0; transform: scale(0.97) translateY(-3px); }
+      to { opacity: 1; transform: scale(1) translateY(0); }
+    }
+    .login-banner-title {
+      font-weight: 600;
+      color: var(--ok-text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .login-banner-desc {
+      color: var(--text-secondary);
+      line-height: 1.4;
+      font-size: 10.8px;
+    }
+    .login-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .login-btn {
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 4.5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elevated);
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 140ms var(--ease-out), border-color 140ms ease;
+    }
+    .login-btn:hover { background: var(--surface-hover); }
+    .login-btn:active { transform: scale(0.96); }
+    .login-btn.primary {
+      background: var(--ok);
+      border-color: transparent;
+      color: #ffffff;
+    }
+    .login-btn.primary:hover { filter: brightness(1.06); }
+    .login-btn.danger {
+      color: var(--text-secondary);
+      border-color: transparent;
+      background: transparent;
+      margin-left: auto;
+    }
+    .login-btn.danger:hover {
+      color: var(--crit-text);
+      background: var(--crit-soft);
+    }
+
+    /* ================= FOOTER STATUS BAR ================= */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 13px 10px;
+      border-top: 1px solid var(--divider);
+      background: var(--bg-chrome);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .best-hint {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .best-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .best-hint strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .updated-at {
+      font-size: 10px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+
+    /* ================= SONNER-STYLE TOAST ================= */
+    .toast {
+      position: fixed;
+      bottom: 38px;
+      left: 50%;
+      transform: translateX(-50%) translateY(8px) scale(0.96);
+      background: var(--toast-bg);
+      color: var(--toast-text);
+      border: 1px solid var(--toast-border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+      z-index: 99;
+      white-space: nowrap;
+      max-width: calc(100% - 24px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+
+    /* Inline Rename Input */
+    .rename-input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 550;
+      padding: 1px 6px;
+      width: 112px;
+      outline: none;
+    }
+
+    /* ================= RESPONSIVE CONTAINER QUERIES ================= */
+    @container panel (max-width: 345px) {
+      .col-labels { display: none; }
+      .row {
+        grid-template-columns: minmax(0,1fr) minmax(0,1fr) 20px;
+        row-gap: 7px;
+        column-gap: 10px;
+        padding: 9px 11px;
+      }
+      .row > .acct-options { grid-column: 3; grid-row: 1; }
+      .acct-info {
+        grid-column: 1 / 3;
+      }
+      .meter-label-inline {
+        display: inline;
+      }
+      .row-actions {
+        display: inline-flex;
+      }
+    }
+
+    @container panel (min-width: 455px) {
+      .col-labels,
+      .row {
+        grid-template-columns: minmax(155px, 1.55fr) 1fr 1fr 20px;
+        gap: 16px;
+        padding-left: 14px;
+        padding-right: 14px;
+      }
+    }
+
+    .menu-panel {
+      position: fixed; inset: auto; margin: 0; padding: 4px;
+      background: var(--surface-elevated); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--card-shadow);
+    }
+    .menu-panel button {
+      display: block; width: 100%; padding: 6px 9px; text-align: left;
+      color: inherit; font: inherit; font-size: 12px; background: transparent; border: 0; cursor: pointer;
+    }
+    .menu-panel button:hover, .menu-panel button:focus-visible { background: var(--surface-hover); }
+    .menu-panel button[hidden] { display: none; }
+    .acct-controls { grid-column: 1 / -1; padding-left: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+    .acct-options { grid-column: 4; grid-row: 1; padding: 0; width: 20px; height: 22px; border-radius: 5px; font: inherit; color: var(--text-secondary); background: transparent; border: 0; cursor: pointer; }
+    .acct-options:hover, .acct-options:focus-visible { background: var(--surface-hover); color: var(--text); }
+    .acct-notice { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .acct-notice.renewal { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row.suggested { box-shadow: inset 2px 0 var(--ok); }
+    .row.suggested .row-pill-btn { color: var(--ok-text); }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Símbolos do conjunto Outline da skill generate-icons. -->
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="quota-icon-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.03 5.48Q10.59 5.25 10.57 4.65L10.54 3.72Q10.52 3.12 11.12 3.12L12.88 3.12Q13.48 3.12 13.46 3.72L13.43 4.65Q13.41 5.25 13.97 5.48L15.22 6Q15.78 6.23 16.19 5.79L16.82 5.11Q17.23 4.68 17.66 5.1L18.9 6.34Q19.32 6.77 18.89 7.18L18.21 7.81Q17.77 8.22 18 8.78L18.52 10.03Q18.75 10.59 19.35 10.57L20.28 10.54Q20.88 10.52 20.88 11.12L20.88 12.88Q20.88 13.48 20.28 13.46L19.35 13.43Q18.75 13.41 18.52 13.97L18 15.22Q17.77 15.78 18.21 16.19L18.89 16.82Q19.32 17.23 18.9 17.66L17.66 18.9Q17.23 19.32 16.82 18.89L16.19 18.21Q15.78 17.77 15.22 18L13.97 18.52Q13.41 18.75 13.43 19.35L13.46 20.28Q13.48 20.88 12.88 20.88L11.12 20.88Q10.52 20.88 10.54 20.28L10.57 19.35Q10.59 18.75 10.03 18.52L8.78 18Q8.22 17.77 7.81 18.21L7.18 18.89Q6.77 19.32 6.34 18.9L5.1 17.66Q4.68 17.23 5.11 16.82L5.79 16.19Q6.23 15.78 6 15.22L5.48 13.97Q5.25 13.41 4.65 13.43L3.72 13.46Q3.12 13.48 3.12 12.88L3.12 11.12Q3.12 10.52 3.72 10.54L4.65 10.57Q5.25 10.59 5.48 10.03L6 8.78Q6.23 8.22 5.79 7.81L5.11 7.18Q4.68 6.77 5.1 6.34L6.34 5.1Q6.77 4.68 7.18 5.11L7.81 5.79Q8.22 6.23 8.78 6z" /><circle cx="12" cy="12" r="2.9" /></symbol>
+    <symbol id="quota-icon-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4" /><path d="M4.5 20.5c.8-3.6 3.9-6 7.5-6s6.7 2.4 7.5 6" /></symbol>
+    <symbol id="quota-icon-chart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v14.5A1.5 1.5 0 0 0 5.5 20H20" /><path d="M9 16v-4" /><path d="M13 16V8" /><path d="M17 16v-6" /></symbol>
+    <symbol id="quota-icon-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16" /><path d="M9.5 6.5V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2" /><path d="M6 6.5l.9 12.6a2 2 0 0 0 2 1.9h6.2a2 2 0 0 0 2-1.9l.9-12.6" /><path d="M10 11v5.5" /><path d="M14 11v5.5" /></symbol>
+  </svg>
+  <div class="app">
+    <!-- COMPACT CAPSULE MODE -->
+    <div class="compact-bar compact-only pywebview-drag-region">
+      <div class="compact-pills" id="compact-pills" title="Clique para expandir"></div>
+      <div class="actions">
+        <button class="icon-btn" id="btn-expand" title="Expandir widget" aria-label="Expandir widget">
+          <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- EXPANDED HEADER -->
+    <div class="header expanded-only pywebview-drag-region">
+      <div class="brand">
+        <span class="app-mark" id="app-mark" aria-hidden="true">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-chart"/></svg>
+        </span>
+        <span class="title">AI Quotas</span>
+        <span class="summary-chip" id="summary-chip">...</span>
+      </div>
+      <div class="actions">
+        <button class="icon-btn" id="btn-refresh" title="Atualizar agora" aria-label="Atualizar agora">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-compact" title="Modo cápsula" aria-label="Modo cápsula">
+          <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-options" popovertarget="settings" aria-label="Opções do widget" title="Opções do widget"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-settings"/></svg></button>
+      </div>
+    </div>
+
+    <!-- SEGMENTED FILTER -->
+    <div class="seg-wrap expanded-only">
+      <div class="segmented" id="provider-tabs" hidden role="tablist" aria-label="Filtrar provedores"></div>
+      <select class="provider-select" id="provider-select" hidden aria-label="Filtrar provedores"></select>
+    </div>
+
+    <!-- MAIN CONTENT -->
+    <div class="content expanded-only" id="content"></div>
+
+    <!-- FOOTER STATUS BAR -->
+    <div class="footer expanded-only">
+      <div class="best-hint" id="best-hint">
+        <span class="best-dot"></span>
+        <span>Sincronizando...</span>
+      </div>
+      <div class="updated-at" id="updated-at">--:--</div>
+    </div>
+  </div>
+
+  <div popover id="settings" class="menu-panel">
+    <button id="btn-theme">Alternar tema</button>
+    <button id="btn-pin">Fixar no topo</button>
+    <button id="btn-hide">Ocultar na bandeja</button>
+  </div>
+  <div popover id="account-menu" class="menu-panel">
+    <button id="rename-account">Renomear</button>
+    <button id="remove-account"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-trash"/></svg><span>Remover conta</span></button>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    let latestState = null;
+    let isLoading = false;
+    let isConnecting = false;
+    let pendingLoginUrl = null;
+    let activeFilter = 'all';
+    let pendingDeleteId = null;
+
+    const PROVIDER_ICONS = {
+      codex: `<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="var(--accent-codex)" stroke-width="1.6"/><circle cx="8" cy="8" r="2" fill="var(--accent-codex)"/></svg>`,
+      antigravity: `<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.2L9.7 6.3L13.8 8L9.7 9.7L8 13.8L6.3 9.7L2.2 8L6.3 6.3L8 2.2Z" fill="var(--accent-ag)"/></svg>`,
+      claude: `<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.4V13.6M2.4 8H13.6M4.1 4.1L11.9 11.9M11.9 4.1L4.1 11.9" stroke="var(--accent-claude)" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+      opencode: `<svg viewBox="0 0 16 16" fill="none"><polyline points="5.5 4.5 2.3 8 5.5 11.5" stroke="var(--accent-opencode)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><polyline points="10.5 4.5 13.7 8 10.5 11.5" stroke="var(--accent-opencode)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    };
+    const GENERIC_PROVIDER_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#quota-icon-chart"/></svg>';
+
+    function showToast(msg, ms = 2600) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), ms);
+    }
+
+    function levelClass(pct) {
+      if (pct === null || pct === undefined || Number.isNaN(pct)) return 'na';
+      if (pct >= 85) return 'crit';
+      if (pct >= 60) return 'warn';
+      return 'ok';
+    }
+
+    function fmtReset(isoStr) {
+      if (!isoStr) return '';
+      const target = new Date(isoStr).getTime();
+      if (!Number.isFinite(target)) return '';
+      const diffSec = Math.max(0, Math.floor((target - Date.now()) / 1000));
+      if (diffSec < 60) return 'agora';
+      const mins = Math.floor(diffSec / 60);
+      if (mins < 60) return `${mins}m`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs < 24) return remM > 0 ? `${hrs}h${String(remM).padStart(2, '0')}` : `${hrs}h`;
+      const days = Math.floor(hrs / 24);
+      const remH = hrs % 24;
+      return remH > 0 ? `${days}d ${remH}h` : `${days}d`;
+    }
+
+    function renderMeter(win, inlineLabel, fallbackLabel) {
+      if (!win || win.used_percent === null || win.used_percent === undefined) {
+        return `
+          <div class="meter">
+            <div class="meter-top">
+              <span class="pct-group">
+                <span class="meter-label-inline">${inlineLabel}</span>
+                <span class="pct na">${fallbackLabel || '--'}</span>
+              </span>
+              <span class="reset"></span>
+            </div>
+            <div class="bar-track"><div class="bar-fill na" style="width:0%"></div></div>
+          </div>`;
+      }
+      const pct = Math.max(0, Math.min(100, Math.round(win.used_percent)));
+      const cls = levelClass(pct);
+      const rst = fmtReset(win.reset_at);
+      const barStyle = pct > 0 ? `width:${pct}%;min-width:6px` : `width:0%`;
+      return `
+        <div class="meter" title="${escapeHtml(win.tooltip)}">
+          <div class="meter-top">
+            <span class="pct-group">
+              <span class="meter-label-inline">${inlineLabel}</span>
+              <span class="pct ${cls}">${pct}%</span>
+            </span>
+            <span class="reset">${rst}</span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill ${cls}" style="${barStyle}"></div>
+          </div>
+        </div>`;
+    }
+
+    function startRename(accountId, currentName, spanEl) {
+      const input = document.createElement('input');
+      input.className = 'rename-input';
+      input.value = currentName;
+      spanEl.replaceWith(input);
+      input.focus();
+      input.select();
+
+      const commit = async () => {
+        const val = input.value.trim();
+        if (val && val !== currentName && window.pywebview?.api) {
+          await window.pywebview.api.set_alias(accountId, val);
+          showToast(`Renomeado para "${val}"`);
+        }
+        input.replaceWith(spanEl);
+        render(latestState);
+        if (val && val !== currentName) refresh(false);
+      };
+      input.addEventListener('blur', commit);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') input.blur();
+        if (e.key === 'Escape') {
+          input.removeEventListener('blur', commit);
+          input.replaceWith(spanEl);
+          render(latestState);
+        }
+      });
+    }
+
+    async function activateCodex(accountId, label) {
+      if (!window.pywebview?.api) return;
+      const res = await window.pywebview.api.activate_codex_account(accountId);
+      if (res && res.ok) {
+        showToast(`Conta "${label}" ativada no Codex`);
+        refresh(false);
+      } else {
+        showToast(res?.error || 'Erro ao ativar conta');
+      }
+    }
+
+    async function removeCodex(accountId, label) {
+      if (pendingDeleteId !== accountId) {
+        pendingDeleteId = accountId;
+        render(latestState);
+        clearTimeout(window._delTimer);
+        window._delTimer = setTimeout(() => {
+          pendingDeleteId = null;
+          document.querySelector('#remove-account span').textContent = 'Remover conta';
+        }, 3500);
+        return;
+      }
+      pendingDeleteId = null;
+      if (!window.pywebview?.api) return;
+      const res = await window.pywebview.api.remove_codex_account(accountId);
+      if (res && res.ok) {
+        showToast(`Conta "${label}" removida`);
+        refresh(false);
+      } else {
+        showToast(res?.error || 'Não foi possível remover');
+      }
+    }
+
+    async function connectNewCodex() {
+      if (!window.pywebview?.api) return;
+      if (pendingLoginUrl) {
+        await window.pywebview.api.copy_text(pendingLoginUrl);
+        showToast('Link copiado! Cole (Ctrl+V) no perfil do navegador');
+        return;
+      }
+      if (isConnecting) return;
+      if (activeFilter !== 'all' && activeFilter !== 'codex') {
+        activeFilter = 'codex';
+      }
+      isConnecting = true;
+      render(latestState);
+      try {
+        const res = await window.pywebview.api.start_codex_login();
+        if (res && res.ok && res.url) {
+          pendingLoginUrl = res.url;
+          showToast(res.copied ? 'Link copiado! Cole no perfil da conta Business' : 'Link pronto! Clique em Copiar link', 4000);
+        } else {
+          showToast(res?.error || 'Não foi possível iniciar o login', 4000);
+        }
+      } catch (e) {
+        showToast('Erro ao iniciar login do Codex', 4000);
+      } finally {
+        isConnecting = false;
+        render(latestState);
+      }
+    }
+
+    async function cancelCodexLogin() {
+      pendingLoginUrl = null;
+      isConnecting = false;
+      if (window.pywebview?.api) {
+        await window.pywebview.api.cancel_codex_login();
+      }
+      showToast('Conexão cancelada');
+      render(latestState);
+    }
+
+    window.onCodexLoginDone = (res) => {
+      pendingLoginUrl = null;
+      isConnecting = false;
+      if (res && res.ok) {
+        if (res.already_existed) {
+          showToast(`"${res.label}" já estava conectada (troque o perfil do navegador)`, 4500);
+        } else {
+          showToast(`Nova conta conectada: ${res.label}`, 3800);
+        }
+      } else if (res && res.error) {
+        showToast(res.error, 4200);
+      }
+      render(latestState);
+    };
+
+    function renderFilters(groups) {
+      const tabs = document.getElementById('provider-tabs');
+      const select = document.getElementById('provider-select');
+      const options = [{key:'all', tab:'Todas', title:'Todos os provedores'}, ...groups];
+      tabs.hidden = groups.length === 0 || groups.length > 4;
+      select.hidden = groups.length <= 4;
+      if (!tabs.hidden) {
+        tabs.innerHTML = options.map(g => `<button class="seg-btn${g.key === activeFilter ? ' active' : ''}"
+          data-filter="${g.key}" title="${escapeHtml(g.title)}" aria-label="${escapeHtml(g.title)}" role="tab" aria-selected="${g.key === activeFilter}">${escapeHtml(g.tab || g.short_label)}</button>`).join('');
+      } else {
+        tabs.replaceChildren();
+      }
+      if (!select.hidden) {
+        select.replaceChildren(...options.map(g => new Option(g.title, g.key)));
+        select.value = activeFilter;
+      }
+    }
+
+    function filterProvider(key) {
+      activeFilter = key;
+      document.getElementById('content').scrollTop = 0;
+      render(latestState);
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+    }
+
+    function availability(account, group) {
+      const windows = group?.secondary_label ? [account.window_5h, account.window_weekly] : [account.window_5h];
+      const labels = [group?.primary_label || '5h', group?.secondary_label || 'semanal'];
+      if (account.stale) return {kind: 'unknown', note: 'Leitura desatualizada'};
+      const blocked = windows.filter(w => Number.isFinite(w?.used_percent) && w.used_percent >= 100);
+      if (blocked.length) {
+        const windowLabel = blocked.length === 2 ? labels.join(' e ') : labels[blocked[0] === windows[0] ? 0 : 1];
+        const limit = 'Limite atingido · ' + windowLabel;
+        const dates = blocked.map(w => Date.parse(w.reset_at));
+        const latest = new Date(Math.max(...dates));
+        let note = 'Renovação sem horário';
+        if (Number.isFinite(latest.getTime())) {
+          const today = new Date();
+          const day = latest.toDateString() === today.toDateString() ? '' :
+            latest.toLocaleDateString('pt-BR', {day:'2-digit', month:'2-digit'}) + ' ';
+          note = latest <= today ? 'Aguardando nova leitura' :
+            'Volta ' + day + 'às ' + latest.toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'});
+          if (windows.some(w => !Number.isFinite(w?.used_percent))) note = note.replace('Volta ', 'Janela renova ');
+        }
+        return {kind:'blocked', limit, note:note + ' · ' + windowLabel};
+      }
+      if (!windows.every(w => Number.isFinite(w?.used_percent) && w.used_percent >= 0)) {
+        return {kind:'unknown', note:'Leitura incompleta'};
+      }
+      return {kind:'ready', score:100 - Math.max(...windows.map(w => w.used_percent))};
+    }
+
+    function positionMenu(menu, anchor) {
+      const r = anchor.getBoundingClientRect();
+      menu.style.left = Math.max(4, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 4)) + 'px';
+      menu.style.top = (r.bottom + menu.offsetHeight + 4 <= innerHeight ? r.bottom + 2 :
+        Math.max(4, r.top - menu.offsetHeight - 2)) + 'px';
+    }
+
+    function render(state) {
+      if (!state) return;
+      latestState = state;
+
+      const theme = state.config?.theme || 'dark';
+      document.documentElement.setAttribute('data-theme', theme);
+      if (document.querySelector('.rename-input, :popover-open')) return;
+      document.getElementById('btn-theme').textContent = theme === 'light' ? 'Usar tema escuro' : 'Usar tema claro';
+      document.body.classList.toggle('compact', Boolean(state.config?.compact));
+      document.getElementById('btn-pin').textContent = state.config?.always_on_top ? 'Desafixar do topo' : 'Fixar no topo';
+
+      const accounts = state.accounts || [];
+      const nativeGroups = [
+        {key:'codex', title:'ChatGPT / Codex', tab:'ChatGPT', short_label:'GPT'},
+        {key:'antigravity', title:'Google AI Pro', tab:'AI Pro', short_label:'AI'},
+        {key:'claude', title:'Claude', tab:'Claude', short_label:'CL'},
+        {key:'opencode', title:'OpenCode Go', tab:'Go', short_label:'GO'},
+      ];
+      const enabled = state.config?.enabled_providers ?? nativeGroups.map(g => g.key);
+      const allGroups = nativeGroups.filter(g => enabled.includes(g.key)).map(g => ({
+        ...g, primary_label:'5h', secondary_label:'Semanal',
+      })).concat(state.custom_groups || []);
+      if (!allGroups.some(g => g.key === activeFilter)) activeFilter = 'all';
+      renderFilters(allGroups);
+      const byKey = new Map(allGroups.map(g => [g.key, g]));
+      const status = new Map(accounts.map(a => [a.id, availability(a, byKey.get(a.provider))]));
+      const ready = a => status.get(a.id).kind === 'ready';
+      const ranked = accounts.filter(a => a.provider === 'codex' && ready(a))
+        .sort((a,b) => status.get(b.id).score - status.get(a.id).score);
+      const alternative = ranked.find(a => !a.is_active);
+      document.getElementById('summary-chip').textContent = accounts.filter(ready).length + '/' + accounts.length + ' livres';
+
+      const compactEl = document.getElementById('compact-pills');
+      const compactGroups = allGroups.slice(0, allGroups.length > 4 ? 3 : 4);
+      compactEl.innerHTML = compactGroups.map(g => {
+        const list = accounts.filter(a => a.provider === g.key);
+        const count = list.filter(ready).length;
+        const details = new Map();
+        for (const a of list) {
+          const info = status.get(a.id);
+          const detail = info.limit || info.note || 'disponível';
+          details.set(detail, (details.get(detail) || 0) + 1);
+        }
+        const label = escapeHtml(g.short_label);
+        const title = g.title + ' · ' + (Array.from(details, ([k,v]) => k + ': ' + v).join(', ') || 'nenhuma conta detectada');
+        return `<button class="c-pill" data-provider="${g.key}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
+          <span class="provider-glyph" aria-hidden="true">${PROVIDER_ICONS[g.key] || GENERIC_PROVIDER_ICON}</span>${label}
+          <span class="c-val">${count}/${list.length}</span></button>`;
+      }).join('');
+      if (allGroups.length > 4) {
+        compactEl.insertAdjacentHTML('beforeend', `<button class="c-pill" data-provider="all" title="Ver todos os provedores">+${allGroups.length - 3}</button>`);
+      } else if (!allGroups.length) {
+        compactEl.innerHTML = '<button class="c-pill" data-provider="all">Configurar provedores</button>';
+      }
+      compactEl.onclick = event => {
+        const btn = event.target.closest('[data-provider]');
+        if (!btn) return;
+        activeFilter = btn.dataset.provider;
+        toggleCompact();
+      };
+
+      const visibleGroups = allGroups.filter(g => activeFilter === 'all' || g.key === activeFilter);
+      const content = document.getElementById('content');
+      content.innerHTML = '';
+      if (!allGroups.length) {
+        content.innerHTML = '<p class="card-add-row">Edite o config.json para ativar os provedores ou adicionar uma fonte de cotas. Consulte o README para ver exemplos.</p>';
+      }
+
+      visibleGroups.forEach(g => {
+        const list = accounts.filter(a => a.provider === g.key);
+        if (g.key === 'codex') {
+          const priority = a => a.is_active ? 0 : (a === alternative ? 1 : 2);
+          list.sort((a,b) => priority(a) - priority(b));
+        }
+        const sec = document.createElement('section');
+        sec.className = 'section';
+
+        const head = document.createElement('div');
+        head.className = 'section-head';
+        const countLabel = String(list.length);
+        head.innerHTML = `
+          <div class="section-title-wrap">
+            <span class="provider-glyph" aria-hidden="true">${PROVIDER_ICONS[g.key] || GENERIC_PROVIDER_ICON}</span>
+            <span class="section-title">${escapeHtml(g.title)}</span>
+            <span class="section-count">${countLabel}</span>
+          </div>
+          ${g.key === 'codex'
+            ? `<button class="pill-action" id="btn-inline-codex" ${isConnecting ? 'disabled' : ''}>${isConnecting ? 'Preparando...' : (pendingLoginUrl ? 'Aguardando...' : '+ Conectar')}</button>`
+            : ''}
+        `;
+        sec.appendChild(head);
+
+        if (g.key === 'codex' && pendingLoginUrl) {
+          const banner = document.createElement('div');
+          banner.className = 'login-banner';
+          banner.innerHTML = `
+            <div class="login-banner-title">
+              <span>Link de login copiado (Ctrl+V)</span>
+              <span style="font-weight:450;opacity:0.8">aguardando...</span>
+            </div>
+            <div class="login-banner-desc">
+              Cole na barra de endereços do <strong>outro perfil do navegador</strong> (da conta Business) e conclua o login.
+            </div>
+            <div class="login-banner-actions">
+              <button class="login-btn primary" id="btn-copy-login">Copiar link</button>
+              <button class="login-btn" id="btn-open-login">Abrir navegador</button>
+              <button class="login-btn danger" id="btn-cancel-login">Cancelar</button>
+            </div>
+          `;
+          sec.appendChild(banner);
+        }
+
+        const card = document.createElement('div');
+        card.className = 'card';
+
+        if (list.length) {
+          const cols = document.createElement('div');
+          cols.className = 'col-labels';
+          cols.innerHTML = `<span>Conta</span><span>${escapeHtml(g.primary_label)}</span><span>${escapeHtml(g.secondary_label)}</span>`;
+          card.appendChild(cols);
+        }
+
+        if (list.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'card-add-row';
+          empty.textContent = g.read_error ? 'Arquivo de cotas ausente ou inválido' : 'Nenhuma conta detectada';
+          card.appendChild(empty);
+        } else {
+          list.forEach(acct => {
+            const row = document.createElement('div');
+            row.className = `row ${acct.stale ? 'stale' : ''}`;
+
+            const dotCls = acct.stale ? 'stale' : (acct.is_active ? 'active' : '');
+            const info = status.get(acct.id);
+            const suggested = acct === alternative;
+            row.classList.toggle('suggested', suggested);
+            const tagHtml = acct.is_active && g.key === 'codex' ? '<span class="tag active">Ativa</span>' : '';
+            const savedCodex = g.key === 'codex' && !acct.is_active;
+            const canSwitch = savedCodex && info.kind === 'ready';
+            const subText = acct.status_note || acct.subtitle || '';
+            const notice = info.note || (suggested ? 'Alternativa sugerida' : '');
+            row.innerHTML = `
+              <div class="acct-info">
+                <div class="acct-top">
+                  <span class="status-dot ${dotCls}"></span>
+                  <span class="acct-name" title="Duplo clique para renomear (${escapeHtml(acct.email || acct.id)})">${escapeHtml(acct.label)}</span>
+                  ${tagHtml}
+                </div>
+                <div class="acct-sub-line">
+                  <span class="acct-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</span>
+                </div>
+              </div>
+              ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--')}
+              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), g.key === 'antigravity' ? 'Indisponível' : '--') : '<div aria-hidden="true"></div>'}
+              <button class="acct-options" aria-label="Opções de ${escapeHtml(acct.label)}" title="Opções da conta" popovertarget="account-menu"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-user"/></svg></button>
+              ${notice || canSwitch ? `<div class="acct-controls">
+                ${notice ? `<span class="acct-notice${info.kind === 'blocked' ? ' renewal' : ''}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}
+                ${canSwitch ? '<button class="row-pill-btn" data-activate>Usar no Codex</button>' : ''}
+              </div>` : ''}
+            `;
+
+            const nameEl = row.querySelector('.acct-name');
+            nameEl.addEventListener('dblclick', () => startRename(acct.id, acct.label, nameEl));
+
+            const useBtn = row.querySelector('[data-activate]');
+            if (useBtn) {
+              useBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                activateCodex(acct.id, acct.label);
+              });
+            }
+            row.querySelector('.acct-options').onclick = e => {
+              const anchor = e.currentTarget;
+              const menu = document.getElementById('account-menu');
+              const remove = document.getElementById('remove-account');
+              remove.hidden = !savedCodex;
+              remove.querySelector('span').textContent = 'Remover conta';
+              pendingDeleteId = null;
+              remove.onclick = () => {
+                if (pendingDeleteId === acct.id) menu.hidePopover();
+                removeCodex(acct.id, acct.label);
+                remove.querySelector('span').textContent = 'Confirmar remoção';
+              };
+              document.getElementById('rename-account').onclick = () => {
+                menu.hidePopover();
+                startRename(acct.id, acct.label, nameEl);
+              };
+              requestAnimationFrame(() => positionMenu(menu, anchor));
+            };
+
+            card.appendChild(row);
+          });
+        }
+
+        sec.appendChild(card);
+        content.appendChild(sec);
+      });
+
+      const inlineBtn = document.getElementById('btn-inline-codex');
+      if (inlineBtn) inlineBtn.onclick = connectNewCodex;
+
+      const copyBtn = document.getElementById('btn-copy-login');
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          if (pendingLoginUrl && window.pywebview?.api) {
+            await window.pywebview.api.copy_text(pendingLoginUrl);
+            showToast('Link copiado! Dê Ctrl+V no perfil da outra conta');
+          }
+        };
+      }
+      const openBtn = document.getElementById('btn-open-login');
+      if (openBtn) {
+        openBtn.onclick = async () => {
+          if (pendingLoginUrl && window.pywebview?.api) {
+            await window.pywebview.api.open_login_url(pendingLoginUrl);
+          }
+        };
+      }
+      const cancelBtn = document.getElementById('btn-cancel-login');
+      if (cancelBtn) cancelBtn.onclick = cancelCodexLogin;
+
+      const best = ranked[0];
+      document.getElementById('best-hint').textContent = best
+        ? 'Maior saldo Codex: ' + best.label + ' (' + Math.floor(status.get(best.id).score) + '% livres)'
+        : (enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta');
+
+      if (state.updated_at) {
+        const dt = new Date(state.updated_at);
+        document.getElementById('updated-at').textContent = dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      }
+    }
+
+    async function refresh(force = false) {
+      if (isLoading || !window.pywebview?.api) return;
+      isLoading = true;
+      document.getElementById('app-mark').classList.add('loading');
+      document.getElementById('btn-refresh').classList.add('spinning');
+      try {
+        const state = await window.pywebview.api.get_state(force);
+        render(state);
+      } catch (e) {
+        showToast('Erro ao atualizar cotas');
+      } finally {
+        isLoading = false;
+        document.getElementById('app-mark').classList.remove('loading');
+        document.getElementById('btn-refresh').classList.remove('spinning');
+      }
+    }
+
+    async function toggleCompact() {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_compact();
+      render(state);
+    }
+
+    document.getElementById('provider-tabs').onclick = event => {
+      const button = event.target.closest('[data-filter]');
+      if (button) filterProvider(button.dataset.filter);
+    };
+    document.getElementById('provider-select').onchange = event => filterProvider(event.target.value);
+
+    // Bind header controls
+    const settings = document.getElementById('settings');
+    settings.addEventListener('toggle', () => {
+      if (settings.matches(':popover-open')) positionMenu(settings, document.getElementById('btn-options'));
+    });
+    settings.addEventListener('click', () => settings.hidePopover());
+    document.getElementById('btn-refresh').onclick = () => refresh(true);
+    document.getElementById('btn-compact').onclick = toggleCompact;
+    document.getElementById('btn-expand').onclick = toggleCompact;
+    document.getElementById('btn-pin').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_pin();
+      render(state);
+      showToast(state.config.always_on_top ? 'Fixado no topo' : 'Solto (não fixo)');
+    };
+    document.getElementById('btn-theme').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_theme();
+      render(state);
+    };
+    document.getElementById('btn-hide').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      await window.pywebview.api.hide_window();
+    };
+
+    window.onQuotaUpdate = (state) => render(state);
+
+    // Tick countdowns every 30s without refetching API
+    setInterval(() => {
+      if (latestState) render(latestState);
+    }, 30000);
+
+    window.addEventListener('pywebviewready', () => {
+      refresh(false);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,1151 @@
+import base64
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = pathlib.Path.home()
+DATA_DIR = pathlib.Path(os.environ.get("AI_QUOTA_WIDGET_HOME") or HOME / ".ai-quota-widget").expanduser().resolve()
+CODEX_PROFILES_DIR = DATA_DIR / "codex-profiles"
+CONFIG_FILE = DATA_DIR / "config.json"
+CACHE_FILE = DATA_DIR / "cache.json"
+
+CODEX_ACTIVE_AUTH = pathlib.Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser() / "auth.json"
+T3_USERDATA = HOME / ".t3" / "userdata"
+T3_SETTINGS = T3_USERDATA / "settings.json"
+T3_ANTIGRAVITY_ROOT = T3_USERDATA / "providers" / "antigravity"
+T3_CODEX_ROOT = T3_USERDATA / "providers" / "codex"
+CLAUDE_CREDS = HOME / ".claude" / ".credentials.json"
+OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
+
+OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token"
+OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+AG_SANDBOX_HOST = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+AG_PROD_HOST = "https://cloudcode-pa.googleapis.com"
+
+# Minimum seconds between live Anthropic OAuth usage calls to avoid HTTP 429
+CLAUDE_MIN_POLL_SEC = 180
+CLAUDE_FORCE_MIN_SEC = 35
+BUILTIN_PROVIDERS = ("codex", "antigravity", "claude", "opencode")
+
+_lock = threading.RLock()
+
+
+def ensure_dirs():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CODEX_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(path: pathlib.Path, default):
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path: pathlib.Path, data):
+    ensure_dirs()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def default_config():
+    return {
+        "always_on_top": True,
+        "compact": False,
+        "theme": "dark",
+        "corner": "bottom-right",
+        "pos": None,
+        "aliases": {},
+        "enabled_providers": [],
+        "custom_providers": {},
+    }
+
+
+def load_config():
+    with _lock:
+        cfg = default_config()
+        saved = load_json(CONFIG_FILE, None)
+        if isinstance(saved, dict):
+            if "enabled_providers" not in saved:
+                cfg["enabled_providers"] = list(BUILTIN_PROVIDERS)
+            cfg.update(saved)
+        if not isinstance(cfg["aliases"], dict):
+            cfg["aliases"] = {}
+        if not isinstance(cfg["enabled_providers"], list):
+            cfg["enabled_providers"] = []
+        if not isinstance(cfg["custom_providers"], dict):
+            cfg["custom_providers"] = {}
+        return cfg
+
+
+def save_config(cfg):
+    with _lock:
+        save_json(CONFIG_FILE, cfg)
+
+
+def load_cache():
+    with _lock:
+        return load_json(CACHE_FILE, {"accounts": {}, "meta": {}})
+
+
+def save_cache(cache):
+    with _lock:
+        save_json(CACHE_FILE, cache)
+
+
+def _decode_jwt_payload(token: str) -> dict:
+    if not token or "." not in token:
+        return {}
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part).decode("utf-8", errors="ignore"))
+    except Exception:
+        return {}
+
+
+def _epoch_to_iso(ts) -> str | None:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def _short_email(email: str) -> str:
+    if not email:
+        return ""
+    return email.split("@")[0]
+
+
+def _http_json(url: str, headers: dict, method: str = "GET", payload: dict | None = None, timeout: int = 12):
+    data = None
+    req_headers = dict(headers)
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 1. CHATGPT / CODEX (MULTI-ACCOUNT)
+# ---------------------------------------------------------------------------
+
+def _extract_codex_meta(auth_data: dict) -> dict:
+    toks = auth_data.get("tokens") or {}
+    id_claims = _decode_jwt_payload(toks.get("id_token", ""))
+    acc_claims = _decode_jwt_payload(toks.get("access_token", ""))
+    auth_claim = acc_claims.get("https://api.openai.com/auth") or id_claims.get("https://api.openai.com/auth") or {}
+    profile_claim = acc_claims.get("https://api.openai.com/profile") or id_claims.get("https://api.openai.com/profile") or {}
+    email = (id_claims.get("email") or profile_claim.get("email") or "").strip()
+    account_id = (toks.get("account_id") or auth_claim.get("chatgpt_account_id") or "").strip()
+    user_id = (auth_claim.get("chatgpt_user_id") or id_claims.get("sub") or "").strip()
+    plan = (auth_claim.get("chatgpt_plan_type") or "").strip()
+    exp = acc_claims.get("exp")
+
+    # Unique key per seat: in ChatGPT Business/Team, all seats share the same workspace account_id,
+    # so we combine account_id with user_id (or email) to avoid overwriting other accounts.
+    user_key = user_id or email.lower()
+    if account_id and user_key:
+        profile_key = f"{account_id}__{user_key}"
+    else:
+        profile_key = user_key or account_id
+
+    return {
+        "email": email,
+        "account_id": account_id,
+        "user_id": user_id,
+        "profile_key": profile_key,
+        "plan": plan,
+        "exp": exp,
+        "access_token": toks.get("access_token", ""),
+        "refresh_token": toks.get("refresh_token", ""),
+    }
+
+
+def _safe_filename(key: str) -> str:
+    return "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in key)[:110]
+
+
+def sync_active_codex_profile() -> str | None:
+    """Capture ~/.codex/auth.json into codex-profiles automatically whenever active account changes."""
+    ensure_dirs()
+    if not CODEX_ACTIVE_AUTH.exists():
+        return None
+    try:
+        data = json.loads(CODEX_ACTIVE_AUTH.read_text(encoding="utf-8"))
+        meta = _extract_codex_meta(data)
+        profile_key = meta["profile_key"]
+        if not profile_key:
+            return None
+        profile_path = CODEX_PROFILES_DIR / f"{_safe_filename(profile_key)}.json"
+        should_write = True
+        if profile_path.exists():
+            try:
+                old = json.loads(profile_path.read_text(encoding="utf-8"))
+                old_exp = _extract_codex_meta(old).get("exp") or 0
+                new_exp = meta.get("exp") or 0
+                if old_exp > new_exp and old.get("tokens", {}).get("access_token"):
+                    should_write = False
+            except Exception:
+                pass
+        if should_write:
+            save_json(profile_path, data)
+        return profile_key
+    except Exception:
+        return None
+
+
+def _refresh_codex_token(profile_path: pathlib.Path, auth_data: dict) -> dict | None:
+    refresh_token = (auth_data.get("tokens") or {}).get("refresh_token")
+    if not refresh_token:
+        return None
+    body = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": OPENAI_CLIENT_ID,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        OPENAI_TOKEN_URL,
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "codex-cli"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        toks = dict(auth_data.get("tokens") or {})
+        if res.get("access_token"):
+            toks["access_token"] = res["access_token"]
+        if res.get("refresh_token"):
+            toks["refresh_token"] = res["refresh_token"]
+        if res.get("id_token"):
+            toks["id_token"] = res["id_token"]
+        updated = dict(auth_data)
+        updated["tokens"] = toks
+        updated["last_refresh"] = datetime.now(timezone.utc).isoformat()
+        save_json(profile_path, updated)
+        return updated
+    except Exception:
+        return None
+
+
+def _discover_codex_profiles() -> tuple[dict[str, tuple[pathlib.Path, dict]], str | None]:
+    active_key = sync_active_codex_profile()
+    profiles: dict[str, tuple[pathlib.Path, dict]] = {}
+
+    # First read our managed profiles (and migrate any legacy account_id-only filenames)
+    for p in list(CODEX_PROFILES_DIR.glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            meta = _extract_codex_meta(d)
+            pkey = meta["profile_key"]
+            if not pkey:
+                continue
+            expected = CODEX_PROFILES_DIR / f"{_safe_filename(pkey)}.json"
+            if p.resolve() != expected.resolve():
+                if not expected.exists():
+                    save_json(expected, d)
+                else:
+                    old_exp = _extract_codex_meta(load_json(expected, {})).get("exp") or 0
+                    if (meta.get("exp") or 0) > old_exp:
+                        save_json(expected, d)
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+                p = expected
+            if pkey not in profiles:
+                profiles[pkey] = (p, d)
+            else:
+                old_exp = _extract_codex_meta(profiles[pkey][1]).get("exp") or 0
+                if (meta.get("exp") or 0) > old_exp:
+                    profiles[pkey] = (p, d)
+        except Exception:
+            continue
+
+    # Also capture any extra T3 Code shadow auth files
+    if T3_CODEX_ROOT.exists():
+        for p in T3_CODEX_ROOT.glob("*/shadow/auth.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                meta = _extract_codex_meta(d)
+                pkey = meta["profile_key"]
+                if not pkey:
+                    continue
+                if pkey not in profiles:
+                    profiles[pkey] = (p, d)
+                else:
+                    old_exp = _extract_codex_meta(profiles[pkey][1]).get("exp") or 0
+                    if (meta.get("exp") or 0) > old_exp:
+                        profiles[pkey] = (p, d)
+            except Exception:
+                continue
+
+    return profiles, active_key
+
+
+def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_active: bool, cfg: dict, cache: dict) -> dict:
+    uid = f"codex:{profile_key}"
+    meta = _extract_codex_meta(auth_data)
+    now = time.time()
+
+    if meta.get("exp") and meta["exp"] - now < 120:
+        refreshed = _refresh_codex_token(path, auth_data)
+        if refreshed:
+            auth_data = refreshed
+            meta = _extract_codex_meta(auth_data)
+
+    def query(m: dict):
+        hdrs = {"Authorization": f"Bearer {m['access_token']}", "User-Agent": "codex-cli"}
+        if m.get("account_id"):
+            hdrs["ChatGPT-Account-Id"] = m["account_id"]
+        return _http_json(OPENAI_USAGE_URL, hdrs, timeout=12)
+
+    data = None
+    err_note = None
+    try:
+        _, data = query(meta)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            refreshed = _refresh_codex_token(path, auth_data)
+            if refreshed:
+                auth_data = refreshed
+                meta = _extract_codex_meta(auth_data)
+                try:
+                    _, data = query(meta)
+                except Exception as e2:
+                    err_note = f"Sessão expirada ({e2})"
+            else:
+                err_note = "Sessão expirada (reconecte)"
+        else:
+            err_note = f"HTTP {e.code}"
+    except Exception:
+        err_note = "Sem conexão"
+
+    email = (data or {}).get("email") or meta.get("email") or ""
+    plan = ((data or {}).get("plan_type") or meta.get("plan") or "").capitalize()
+    default_label = _short_email(email) or profile_key[:10]
+    label = cfg.get("aliases", {}).get(uid) or default_label
+    subtitle = f"{plan} · {_short_email(email)}" if plan and email else (plan or email)
+
+    if data:
+        rl = data.get("rate_limit") or {}
+        pw = rl.get("primary_window")
+        sw = rl.get("secondary_window")
+        win5 = None
+        if isinstance(pw, dict):
+            win5 = {
+                "used_percent": pw.get("used_percent"),
+                "reset_at": _epoch_to_iso(pw.get("reset_at")),
+                "tooltip": f"Janela 5h: {pw.get('used_percent')}% usado",
+            }
+        winw = None
+        if isinstance(sw, dict):
+            winw = {
+                "used_percent": sw.get("used_percent"),
+                "reset_at": _epoch_to_iso(sw.get("reset_at")),
+                "tooltip": f"Semanal: {sw.get('used_percent')}% usado",
+            }
+        rec = {
+            "id": uid,
+            "raw_id": profile_key,
+            "provider": "codex",
+            "label": label,
+            "email": email,
+            "subtitle": subtitle,
+            "is_active": is_active,
+            "stale": False,
+            "status_note": "",
+            "window_5h": win5,
+            "window_weekly": winw,
+        }
+        cache.setdefault("accounts", {})[uid] = rec
+        return rec
+
+    cached = (cache.get("accounts") or {}).get(uid)
+    if cached:
+        out = dict(cached)
+        out["label"] = label
+        out["is_active"] = is_active
+        out["stale"] = True
+        out["status_note"] = err_note or "Offline"
+        return out
+
+    return {
+        "id": uid,
+        "raw_id": profile_key,
+        "provider": "codex",
+        "label": label,
+        "email": email,
+        "subtitle": subtitle,
+        "is_active": is_active,
+        "stale": True,
+        "status_note": err_note or "Sem dados",
+        "window_5h": None,
+        "window_weekly": None,
+    }
+
+
+def find_codex_exe() -> str | None:
+    in_path = shutil.which("codex")
+    if in_path:
+        return in_path
+    base = HOME / "AppData" / "Roaming" / "OpenBot" / "provider-runtimes" / "codex"
+    if base.exists():
+        matches = sorted(base.rglob("codex.exe"), reverse=True)
+        if matches:
+            return str(matches[0])
+    return None
+
+
+_login_lock = threading.Lock()
+_active_login: dict | None = None
+
+
+def copy_to_clipboard(text: str) -> bool:
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["clip.exe"],
+            input=text,
+            text=True,
+            check=True,
+            timeout=3,
+            creationflags=creationflags,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def open_external_url(url: str) -> dict:
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return {"ok": False, "error": "URL inválida"}
+    try:
+        os.startfile(url)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120]}
+
+
+def cancel_codex_login() -> dict:
+    global _active_login
+    with _login_lock:
+        sess = _active_login
+        _active_login = None
+    if sess:
+        sess["cancelled"] = True
+        proc = sess.get("proc")
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        tmp_dir = sess.get("tmp_dir")
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return {"ok": True}
+
+
+def start_codex_login(on_complete=None) -> dict:
+    """Start an isolated codex login server, return the OAuth URL immediately and watch completion."""
+    global _active_login
+    cancel_codex_login()
+
+    codex_exe = find_codex_exe()
+    if not codex_exe:
+        return {"ok": False, "error": "Executável codex.exe não encontrado"}
+
+    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="codex-login-"))
+    env = dict(os.environ)
+    env["CODEX_HOME"] = str(tmp_dir)
+    # Prevent codex from silently opening the wrong default browser profile;
+    # the user pastes the copied URL into whichever browser profile they want (or clicks "Abrir").
+    env["BROWSER"] = "none"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    try:
+        proc = subprocess.Popen(
+            [codex_exe, "login", "-c", 'cli_auth_credentials_store="file"'],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            creationflags=creationflags,
+        )
+    except Exception as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"ok": False, "error": str(e)[:120]}
+
+    sess = {
+        "proc": proc,
+        "tmp_dir": tmp_dir,
+        "cancelled": False,
+        "url": None,
+        "lines": [],
+    }
+    url_ready = threading.Event()
+
+    def _reader():
+        try:
+            if proc.stdout:
+                for line in iter(proc.stdout.readline, ""):
+                    sess["lines"].append(line.strip())
+                    if not sess["url"]:
+                        m = re.search(r"https://auth\.openai\.com/\S+", line)
+                        if m:
+                            sess["url"] = m.group(0)
+                            url_ready.set()
+        except Exception:
+            pass
+        finally:
+            url_ready.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    url_ready.wait(timeout=8.0)
+
+    url = sess.get("url")
+    if not url:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        err_lines = [ln for ln in sess["lines"] if ln]
+        return {"ok": False, "error": (err_lines[-1][:120] if err_lines else "Não foi possível iniciar o servidor de login")}
+
+    with _login_lock:
+        _active_login = sess
+
+    copied = copy_to_clipboard(url)
+
+    def _watcher():
+        global _active_login
+        result = None
+        try:
+            proc.wait(timeout=300)
+            if sess["cancelled"]:
+                return
+            auth_file = tmp_dir / "auth.json"
+            if not auth_file.exists():
+                err_lines = [ln for ln in sess["lines"] if ln]
+                result = {"ok": False, "error": err_lines[-1][:120] if err_lines else "Login não concluído"}
+            else:
+                data = json.loads(auth_file.read_text(encoding="utf-8"))
+                meta = _extract_codex_meta(data)
+                profile_key = meta["profile_key"]
+                if not profile_key:
+                    result = {"ok": False, "error": "Token sem identificação de conta"}
+                else:
+                    ensure_dirs()
+                    target = CODEX_PROFILES_DIR / f"{_safe_filename(profile_key)}.json"
+                    already_existed = target.exists()
+                    save_json(target, data)
+                    label = _short_email(meta.get("email", "")) or profile_key[:10]
+                    result = {
+                        "ok": True,
+                        "account_id": profile_key,
+                        "label": label,
+                        "already_existed": already_existed,
+                    }
+        except subprocess.TimeoutExpired:
+            if not sess["cancelled"]:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                result = {"ok": False, "error": "Tempo esgotado (5 min). Clique em + Conectar para tentar de novo."}
+        except Exception as e:
+            if not sess["cancelled"]:
+                result = {"ok": False, "error": str(e)[:120]}
+        finally:
+            with _login_lock:
+                if _active_login is sess:
+                    _active_login = None
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if result is not None and on_complete and not sess["cancelled"]:
+                try:
+                    on_complete(result)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_watcher, daemon=True).start()
+    return {"ok": True, "url": url, "copied": copied}
+
+
+def connect_new_codex_account() -> dict:
+    return start_codex_login()
+
+
+def activate_codex_account(uid: str) -> dict:
+    """Copy a saved codex profile to ~/.codex/auth.json for 1-click switching."""
+    raw_id = uid.removeprefix("codex:")
+    profiles, _ = _discover_codex_profiles()
+    entry = profiles.get(raw_id)
+    if not entry:
+        return {"ok": False, "error": "Perfil não encontrado"}
+    _, auth_data = entry
+    try:
+        ensure_dirs()
+        if CODEX_ACTIVE_AUTH.exists():
+            shutil.copy2(CODEX_ACTIVE_AUTH, DATA_DIR / "last-codex-auth.bak.json")
+        CODEX_ACTIVE_AUTH.parent.mkdir(parents=True, exist_ok=True)
+        save_json(CODEX_ACTIVE_AUTH, auth_data)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120]}
+
+
+def remove_codex_account(uid: str) -> dict:
+    """Remove a saved inactive Codex profile from codex-profiles."""
+    raw_id = uid.removeprefix("codex:")
+    profiles, active_key = _discover_codex_profiles()
+    if raw_id == active_key:
+        return {"ok": False, "error": "Não é possível remover a conta ativa no T3"}
+    entry = profiles.get(raw_id)
+    if not entry:
+        return {"ok": False, "error": "Perfil não encontrado"}
+    path, _ = entry
+    try:
+        if path.parent.resolve() == CODEX_PROFILES_DIR.resolve() and path.exists():
+            path.unlink()
+        cache = load_cache()
+        if uid in (cache.get("accounts") or {}):
+            del cache["accounts"][uid]
+            save_cache(cache)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120]}
+
+
+# ---------------------------------------------------------------------------
+# 2. GOOGLE AI PRO / ANTIGRAVITY
+# ---------------------------------------------------------------------------
+
+def _gemini_weekly_quota(summary: dict) -> dict | None:
+    quotas = []
+    for group in summary.get("groups") or []:
+        name = str(group.get("displayName") or "")
+        for bucket in group.get("buckets") or []:
+            bucket_id = str(bucket.get("bucketId") or "").lower()
+            if bucket.get("window") != "weekly" or bucket_id.startswith("3p-"):
+                continue
+            if "gemini" not in name.lower() and not bucket_id.startswith("gemini-"):
+                continue
+            remaining_data = bucket.get("remaining")
+            if not isinstance(remaining_data, dict):
+                remaining_data = {}
+            remaining = bucket.get("remainingFraction", remaining_data.get("remainingFraction"))
+            if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+                continue
+            used = round((1 - remaining) * 100, 1)
+            quotas.append({
+                "used_percent": used,
+                "reset_at": bucket.get("resetTime") or remaining_data.get("resetTime"),
+                "tooltip": f"{name or 'Gemini'} semanal: {used:.0f}% usado",
+                "source": "gemini-weekly",
+            })
+    return max(quotas, key=lambda quota: quota["used_percent"], default=None)
+
+
+def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dict | None:
+    tok_file = sub_dir / "antigravity-acp" / "antigravity-oauth-token"
+    if not tok_file.exists():
+        return None
+    try:
+        d = json.loads(tok_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    email = d.get("id_token_email") or sub_dir.name[:10]
+    uid = f"ag:{email}"
+    label = cfg.get("aliases", {}).get(uid) or _short_email(email)
+    tok = d.get("token") or {}
+    access = tok.get("access_token") if isinstance(tok, dict) else None
+
+    if not access:
+        return None
+
+    headers = {
+        "Authorization": f"Bearer {access}",
+        "Content-Type": "application/json",
+        "User-Agent": "antigravity/1.0",
+    }
+
+    win5 = None
+    winw = None
+    err_note = None
+
+    try:
+        _, lc = _http_json(
+            f"{AG_SANDBOX_HOST}/v1internal:loadCodeAssist",
+            headers,
+            method="POST",
+            payload={"metadata": {"ideType": "ANTIGRAVITY"}},
+            timeout=10,
+        )
+        proj = lc.get("cloudaicompanionProject") or "aicode-consumers"
+
+        # 5h rolling quota for Gemini models (live in sandbox host)
+        _, rq = _http_json(
+            f"{AG_SANDBOX_HOST}/v1internal:retrieveUserQuota",
+            headers,
+            method="POST",
+            payload={"project": proj},
+            timeout=10,
+        )
+        gemini_buckets = [
+            b
+            for b in (rq.get("buckets") or [])
+            if str(b.get("modelId", "")).startswith("gemini-") and b.get("remainingFraction") is not None
+        ]
+        if gemini_buckets:
+            worst = min(gemini_buckets, key=lambda b: float(b["remainingFraction"]))
+            used = round((1.0 - float(worst["remainingFraction"])) * 100.0, 1)
+            win5 = {
+                "used_percent": used,
+                "reset_at": worst.get("resetTime"),
+                "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
+            }
+
+        for host in (AG_PROD_HOST, AG_SANDBOX_HOST):
+            try:
+                _, qs = _http_json(
+                    f"{host}/v1internal:retrieveUserQuotaSummary",
+                    headers,
+                    method="POST",
+                    payload={"project": proj},
+                    timeout=10,
+                )
+                winw = _gemini_weekly_quota(qs)
+                if winw:
+                    break
+            except Exception:
+                continue
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            err_note = "Abra esta conta no T3 para renovar"
+        else:
+            err_note = f"HTTP {e.code}"
+    except Exception:
+        err_note = "Sem conexão"
+
+    if win5 is not None or winw is not None:
+        rec = {
+            "id": uid,
+            "provider": "antigravity",
+            "label": label,
+            "email": email,
+            "subtitle": _short_email(email),
+            "is_active": False,
+            "stale": False,
+            "status_note": "",
+            "window_5h": win5,
+            "window_weekly": winw,
+        }
+        cache.setdefault("accounts", {})[uid] = rec
+        return rec
+
+    cached = (cache.get("accounts") or {}).get(uid)
+    if cached:
+        out = dict(cached)
+        out["label"] = label
+        out["stale"] = True
+        out["status_note"] = err_note or "Expirada"
+        if (out.get("window_weekly") or {}).get("source") != "gemini-weekly":
+            out["window_weekly"] = None
+        return out
+
+    return {
+        "id": uid,
+        "provider": "antigravity",
+        "label": label,
+        "email": email,
+        "subtitle": _short_email(email),
+        "is_active": False,
+        "stale": True,
+        "status_note": err_note or "Sem dados",
+        "window_5h": None,
+        "window_weekly": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. CLAUDE (1 ACCOUNT, RATE-LIMIT SAFE)
+# ---------------------------------------------------------------------------
+
+def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
+    if not CLAUDE_CREDS.exists():
+        return []
+    try:
+        creds = json.loads(CLAUDE_CREDS.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    oauth = creds.get("claudeAiOauth") or {}
+    access = oauth.get("accessToken")
+    if not access:
+        return []
+
+    uid = "claude:default"
+    sub_type = (oauth.get("subscriptionType") or "pro").capitalize()
+    label = cfg.get("aliases", {}).get(uid) or f"Claude {sub_type}"
+    meta = cache.setdefault("meta", {})
+    last_ts = float(meta.get("claude_last_fetch") or 0)
+    backoff_until = float(meta.get("claude_backoff_until") or 0)
+    now = time.time()
+
+    cached = (cache.get("accounts") or {}).get(uid)
+    min_gap = CLAUDE_FORCE_MIN_SEC if force else CLAUDE_MIN_POLL_SEC
+    if cached and (now < backoff_until or (now - last_ts) < min_gap):
+        out = dict(cached)
+        out["label"] = label
+        if now < backoff_until:
+            out["stale"] = True
+            out["status_note"] = "Limite de consultas (cache)"
+        return [out]
+
+    err_note = None
+    data = None
+    try:
+        _, data = _http_json(
+            CLAUDE_USAGE_URL,
+            {
+                "Authorization": f"Bearer {access}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-code/2.0",
+            },
+            timeout=12,
+        )
+        meta["claude_last_fetch"] = now
+        meta["claude_backoff_until"] = 0
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            meta["claude_backoff_until"] = now + 300
+            err_note = "Limite de consultas (cache)"
+        elif e.code == 401:
+            err_note = "Sessão expirada (rode claude /login)"
+        else:
+            err_note = f"HTTP {e.code}"
+    except Exception:
+        err_note = "Sem conexão"
+
+    if data:
+        fh = data.get("five_hour") or {}
+        sd = data.get("seven_day") or {}
+        rec = {
+            "id": uid,
+            "provider": "claude",
+            "label": label,
+            "email": "",
+            "subtitle": f"Plano {sub_type}",
+            "is_active": True,
+            "stale": False,
+            "status_note": "",
+            "window_5h": {
+                "used_percent": fh.get("utilization"),
+                "reset_at": fh.get("resets_at"),
+                "tooltip": f"Sessão 5h: {fh.get('utilization')}%",
+            }
+            if fh.get("utilization") is not None
+            else None,
+            "window_weekly": {
+                "used_percent": sd.get("utilization"),
+                "reset_at": sd.get("resets_at"),
+                "tooltip": f"Semanal 7d: {sd.get('utilization')}%",
+            }
+            if sd.get("utilization") is not None
+            else None,
+        }
+        cache.setdefault("accounts", {})[uid] = rec
+        return [rec]
+
+    if cached:
+        out = dict(cached)
+        out["label"] = label
+        out["stale"] = True
+        out["status_note"] = err_note or ""
+        return [out]
+
+    return [
+        {
+            "id": uid,
+            "provider": "claude",
+            "label": label,
+            "email": "",
+            "subtitle": f"Plano {sub_type}",
+            "is_active": True,
+            "stale": True,
+            "status_note": err_note or "Sem dados",
+            "window_5h": None,
+            "window_weekly": None,
+        }
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 4. OPENCODE GO (1 ACCOUNT, READ-ONLY SQLITE + OFFICIAL ENDPOINT)
+# ---------------------------------------------------------------------------
+
+def _read_opencode_go_key() -> str | None:
+    if not OPENCODE_DB.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=3)
+        rows = con.execute(
+            "SELECT value FROM credential WHERE integration_id = 'opencode-go' AND active = 1 ORDER BY time_updated DESC LIMIT 1"
+        ).fetchall()
+        con.close()
+        if not rows:
+            return None
+        val = json.loads(rows[0][0])
+        return val.get("key") or val.get("apiKey") or val.get("token")
+    except Exception:
+        return None
+
+
+def _fetch_opencode(cfg: dict, cache: dict) -> list[dict]:
+    key = _read_opencode_go_key()
+    if not key:
+        return []
+
+    uid = "opencode:go"
+    label = cfg.get("aliases", {}).get(uid) or "OpenCode Go"
+    data = None
+    err_note = None
+    try:
+        _, data = _http_json(
+            OPENCODE_USAGE_URL,
+            {"Authorization": f"Bearer {key}", "User-Agent": "ai-quota-widget/1.0"},
+            timeout=12,
+        )
+    except urllib.error.HTTPError as e:
+        err_note = f"HTTP {e.code}"
+    except Exception:
+        err_note = "Sem conexão"
+
+    if data and isinstance(data.get("usage"), dict):
+        u = data["usage"]
+        rolling = u.get("rolling") or {}
+        weekly = u.get("weekly") or {}
+        monthly = u.get("monthly") or {}
+        monthly_pct = monthly.get("percent")
+        subtitle = f"Mensal: {monthly_pct}%" if monthly_pct is not None else "OpenCode Zen Go"
+
+        rec = {
+            "id": uid,
+            "provider": "opencode",
+            "label": label,
+            "email": "",
+            "subtitle": subtitle,
+            "is_active": True,
+            "stale": False,
+            "status_note": "",
+            "window_5h": {
+                "used_percent": rolling.get("percent"),
+                "reset_at": rolling.get("resetsAt"),
+                "tooltip": f"Rolling 5h: {rolling.get('percent')}%",
+            }
+            if rolling.get("percent") is not None
+            else None,
+            "window_weekly": {
+                "used_percent": weekly.get("percent"),
+                "reset_at": weekly.get("resetsAt"),
+                "tooltip": f"Semanal: {weekly.get('percent')}% (Mensal: {monthly_pct}%)",
+            }
+            if weekly.get("percent") is not None
+            else None,
+        }
+        cache.setdefault("accounts", {})[uid] = rec
+        return [rec]
+
+    cached = (cache.get("accounts") or {}).get(uid)
+    if cached:
+        out = dict(cached)
+        out["label"] = label
+        out["stale"] = True
+        out["status_note"] = err_note or "Offline"
+        return [out]
+
+    return [
+        {
+            "id": uid,
+            "provider": "opencode",
+            "label": label,
+            "email": "",
+            "subtitle": "OpenCode Zen Go",
+            "is_active": True,
+            "stale": True,
+            "status_note": err_note or "Sem dados",
+            "window_5h": None,
+            "window_weekly": None,
+        }
+    ]
+
+
+# ---------------------------------------------------------------------------
+# AGGREGATOR
+# ---------------------------------------------------------------------------
+
+def _custom_window(window):
+    if not isinstance(window, dict):
+        return None
+    used = window.get("used_percent")
+    if type(used) not in (int, float) or not 0 <= used <= 100:
+        return None
+    reset = window.get("reset_at")
+    return {"used_percent": used, "reset_at": reset if isinstance(reset, str) else None}
+
+
+def _custom_sources(cfg):
+    groups = []
+    accounts = []
+    for slug, source in cfg["custom_providers"].items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", slug) or not isinstance(source, dict):
+            continue
+        filename = source.get("file")
+        if not isinstance(filename, str) or not filename.strip():
+            continue
+
+        key = f"custom:{slug}"
+        title = str(source.get("name") or slug)[:80]
+        primary = str(source.get("primary_label") or "Principal")[:24]
+        secondary = str(source.get("secondary_label") or "")[:24]
+        path = DATA_DIR / pathlib.Path(filename).expanduser()
+        entries = load_json(path, None)
+        groups.append({
+            "key": key,
+            "title": title,
+            "short_label": str(source.get("short_label") or title.upper()[:3])[:4],
+            "primary_label": primary,
+            "secondary_label": secondary,
+            "read_error": not isinstance(entries, list),
+        })
+        if not isinstance(entries, list):
+            continue
+
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            identifier = entry.get("id")
+            if not isinstance(identifier, str) or not identifier or identifier in seen:
+                continue
+            seen.add(identifier)
+            uid = f"{key}:{identifier}"
+            windows = [_custom_window(entry.get("primary")), _custom_window(entry.get("secondary")) if secondary else None]
+            stale = entry.get("stale") is True
+            for window in windows:
+                if window and window["reset_at"]:
+                    try:
+                        reset = datetime.fromisoformat(window["reset_at"])
+                        if reset.tzinfo is None:
+                            window["reset_at"] = None
+                        elif reset <= datetime.now(timezone.utc):
+                            stale = True
+                    except ValueError:
+                        window["reset_at"] = None
+            accounts.append({
+                "id": uid,
+                "provider": key,
+                "label": str(cfg["aliases"].get(uid) or entry.get("label") or identifier),
+                "stale": stale,
+                "window_5h": windows[0],
+                "window_weekly": windows[1],
+            })
+    return groups, accounts
+
+
+def collect_all(force: bool = False) -> dict:
+    cfg = load_config()
+    cache = load_cache()
+    enabled = cfg["enabled_providers"]
+
+    codex_profiles, active_codex_id = _discover_codex_profiles() if "codex" in enabled else ({}, None)
+    ag_dirs = []
+    if "antigravity" in enabled and T3_ANTIGRAVITY_ROOT.is_dir():
+        ag_dirs = sorted(p for p in T3_ANTIGRAVITY_ROOT.iterdir() if p.is_dir())
+
+    results_codex = []
+    results_ag = []
+    results_claude = []
+    results_opencode = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        f_codex = [
+            pool.submit(_fetch_one_codex, acc_id, path, auth_data, acc_id == active_codex_id, cfg, cache)
+            for acc_id, (path, auth_data) in codex_profiles.items()
+        ]
+        f_ag = [pool.submit(_fetch_one_antigravity, d, cfg, cache) for d in ag_dirs]
+        f_claude = pool.submit(_fetch_claude, cfg, cache, force) if "claude" in enabled else None
+        f_oc = pool.submit(_fetch_opencode, cfg, cache) if "opencode" in enabled else None
+
+        for f in f_codex:
+            r = f.result()
+            if r:
+                results_codex.append(r)
+        for f in f_ag:
+            r = f.result()
+            if r:
+                results_ag.append(r)
+        results_claude = (f_claude.result() or []) if f_claude else []
+        results_opencode = (f_oc.result() or []) if f_oc else []
+
+    # Sort ChatGPT accounts: active first, then lowest 5h usage
+    results_codex.sort(
+        key=lambda a: (
+            0 if a.get("is_active") else 1,
+            a["window_5h"]["used_percent"] if (a.get("window_5h") and a["window_5h"].get("used_percent") is not None) else 999,
+            a.get("label", "").lower(),
+        )
+    )
+    results_ag.sort(key=lambda a: a.get("label", "").lower())
+
+    save_cache(cache)
+    custom_groups, custom_accounts = _custom_sources(cfg)
+
+    return {
+        "accounts": results_codex + results_ag + results_claude + results_opencode + custom_accounts,
+        "custom_groups": custom_groups,
+        "config": cfg,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+if __name__ == "__main__":
+    state = collect_all(force=False)
+    print(f"Total accounts: {len(state['accounts'])}")
+    for a in state["accounts"]:
+        w5 = a["window_5h"]["used_percent"] if a.get("window_5h") else None
+        ww = a["window_weekly"]["used_percent"] if a.get("window_weekly") else None
+        print(f"  [{a['provider']:11s}] {a['label']:16s} | 5h={w5} | sem={ww} | stale={a['stale']} | {a['status_note'] or a['subtitle']}")

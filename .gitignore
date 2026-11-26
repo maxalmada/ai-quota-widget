@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.log
+config.json
+cache.json
+auth.json
+*.bak.json
+.ai-quota-widget/
+codex-profiles/
+.credentials.json
+*.db
+*.db-*

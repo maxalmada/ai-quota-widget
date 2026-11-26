@@ -1,0 +1,548 @@
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import pathlib
+import sys
+import threading
+import time
+
+import traceback
+from datetime import datetime
+
+_LOG_DIR = pathlib.Path(os.environ.get("AI_QUOTA_WIDGET_HOME") or pathlib.Path.home() / ".ai-quota-widget").expanduser()
+_LOG_DIR.mkdir(parents=True, exist_ok=True)
+_LOG_PATH = _LOG_DIR / "widget.log"
+
+
+def _log(msg: str):
+    try:
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%H:%M:%S')}] [pid={os.getpid()}] {msg}\n")
+    except Exception:
+        pass
+
+
+# Ensure pythonw.exe (no console) never crashes on stdout/stderr writes (e.g. bottle/pywebview)
+if sys.stdout is None or sys.stderr is None:
+    _log_file = open(_LOG_PATH, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _log_file
+    if sys.stderr is None:
+        sys.stderr = _log_file
+
+import pystray
+import webview
+from PIL import Image
+
+import providers
+
+BASE_DIR = pathlib.Path(__file__).resolve().parent
+UI_HTML = BASE_DIR / "ui" / "index.html"
+VBS_LAUNCHER = BASE_DIR / "iniciar-widget.vbs"
+STARTUP_LINK = (
+    pathlib.Path(os.environ.get("APPDATA", ""))
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+    / "AI-Quota-Widget.vbs"
+)
+
+EXPANDED_W = 412
+EXPANDED_H = 610
+COMPACT_W = 340
+COMPACT_H = 44
+MARGIN = 14
+POLL_INTERVAL_SEC = 60
+WATCH_INTERVAL_SEC = 2
+
+# Win32 constants for Windows 11 rounded corners, native shadow/border, and work area
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_BORDER_COLOR = 34
+DWMWCP_ROUND = 2
+SPI_GETWORKAREA = 0x0030
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+SW_SHOW = 5
+
+
+def _ensure_single_instance():
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AIQuotaWidget_Mutex")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return mutex
+
+
+def _get_work_area():
+    rect = ctypes.wintypes.RECT()
+    ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _corner_coords(corner: str, w: int, h: int) -> tuple[int, int]:
+    left, top, right, bottom = _get_work_area()
+    if corner == "top-right":
+        return right - w - MARGIN, top + MARGIN
+    if corner == "top-left":
+        return left + MARGIN, top + MARGIN
+    if corner == "bottom-left":
+        return left + MARGIN, bottom - h - MARGIN
+    return right - w - MARGIN, bottom - h - MARGIN
+
+
+# Private Win32 DLL handles (never mutate global ctypes.windll.user32 used by pywebview!)
+_user32 = ctypes.WinDLL("user32")
+_user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
+_user32.FindWindowW.restype = ctypes.wintypes.HWND
+_user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.SetWindowPos.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint,
+]
+_dwmapi = ctypes.WinDLL("dwmapi")
+_dwmapi.DwmSetWindowAttribute.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.wintypes.DWORD,
+    ctypes.c_void_p,
+    ctypes.wintypes.DWORD,
+]
+
+
+def _find_window_hwnd(title: str) -> int:
+    return int(_user32.FindWindowW(None, title) or 0)
+
+
+def _apply_win11_polish(title: str, on_top: bool, theme: str = "dark"):
+    hwnd = _find_window_hwnd(title)
+    if not hwnd:
+        return
+    try:
+        pref = ctypes.c_int(DWMWCP_ROUND)
+        _dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+        dark_val = ctypes.c_int(1 if theme == "dark" else 0)
+        _dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ctypes.byref(dark_val),
+            ctypes.sizeof(dark_val),
+        )
+        # Subtle Win11 native frame hairline matching current theme (COLORREF is 0x00BBGGRR)
+        border_color = ctypes.c_uint(0x002E2A2A if theme == "dark" else 0x00DFDCD8)
+        _dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            ctypes.byref(border_color),
+            ctypes.sizeof(border_color),
+        )
+    except Exception:
+        pass
+    try:
+        flag = ctypes.wintypes.HWND(HWND_TOPMOST if on_top else HWND_NOTOPMOST)
+        _user32.ShowWindow(hwnd, SW_SHOW)
+        _user32.SetWindowPos(
+            hwnd, flag, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        )
+    except Exception:
+        pass
+
+
+def _create_tray_icon_image(theme: str) -> Image.Image:
+    filename = "tray-light.png" if theme == "light" else "tray-dark.png"
+    with Image.open(UI_HTML.with_name(filename)) as icon:
+        return icon.copy()
+
+
+def _is_startup_enabled() -> bool:
+    return STARTUP_LINK.exists()
+
+
+def _toggle_startup():
+    if STARTUP_LINK.exists():
+        try:
+            STARTUP_LINK.unlink()
+        except Exception:
+            pass
+    else:
+        try:
+            STARTUP_LINK.parent.mkdir(parents=True, exist_ok=True)
+            pyw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+            pyw_cmd = str(pyw) if pyw.exists() else "pythonw.exe"
+            content = (
+                'Set WshShell = CreateObject("WScript.Shell")\n'
+                f'WshShell.CurrentDirectory = "{BASE_DIR}"\n'
+                f'WshShell.Run """{pyw_cmd}"" ""{BASE_DIR / "app.py"}""", 1, False\n'
+            )
+            STARTUP_LINK.write_text(content, encoding="utf-8")
+        except Exception:
+            pass
+
+
+class JsApi:
+    """Clean bridge exposed to WebView2 JS without exposing internal handles."""
+
+    def __init__(self, ctrl: "WidgetController"):
+        self._ctrl = ctrl
+
+    def get_state(self, force: bool = False):
+        return self._ctrl.get_state(force)
+
+    def toggle_compact(self):
+        return self._ctrl.toggle_compact()
+
+    def toggle_pin(self):
+        return self._ctrl.toggle_pin()
+
+    def toggle_theme(self):
+        return self._ctrl.toggle_theme()
+
+    def set_alias(self, account_id: str, new_name: str):
+        return self._ctrl.set_alias(account_id, new_name)
+
+    def connect_new_codex_account(self):
+        return self._ctrl.start_codex_login()
+
+    def start_codex_login(self):
+        return self._ctrl.start_codex_login()
+
+    def cancel_codex_login(self):
+        return self._ctrl.cancel_codex_login()
+
+    def copy_text(self, text: str):
+        return {"ok": providers.copy_to_clipboard(text)}
+
+    def open_login_url(self, url: str):
+        return providers.open_external_url(url)
+
+    def activate_codex_account(self, account_id: str):
+        return self._ctrl.activate_codex_account(account_id)
+
+    def remove_codex_account(self, account_id: str):
+        return self._ctrl.remove_codex_account(account_id)
+
+    def hide_window(self):
+        return self._ctrl.hide_window()
+
+
+class WidgetController:
+    def __init__(self):
+        self.cfg = providers.load_config()
+        self.window = None
+        self.tray = None
+        self.visible = True
+        self.stop_event = threading.Event()
+        self.latest_state = None
+        self.last_account_count = 0
+        self.title = "AI Quotas"
+
+    def _dims(self):
+        if self.cfg.get("compact"):
+            return COMPACT_W, COMPACT_H
+        _, top, _, bottom = _get_work_area()
+        max_h = max(520, (bottom - top) - (MARGIN * 2))
+        count = len((self.latest_state or {}).get("accounts") or [])
+        if count <= 6:
+            h = EXPANDED_H
+        else:
+            h = EXPANDED_H + (count - 6) * 44
+        return EXPANDED_W, min(h, max_h)
+
+    def _maybe_resize_for_accounts(self, state: dict):
+        count = len((state or {}).get("accounts") or [])
+        if count != self.last_account_count:
+            self.last_account_count = count
+            if not self.cfg.get("compact"):
+                self._apply_size_and_corner(reanchor=True)
+
+    def _push_to_ui(self, state: dict):
+        self.latest_state = state
+        self._maybe_resize_for_accounts(state)
+        if self.window:
+            try:
+                payload = json.dumps(state, ensure_ascii=False)
+                self.window.evaluate_js(f"window.onQuotaUpdate && window.onQuotaUpdate({payload})")
+            except Exception:
+                pass
+
+    def _apply_size_and_corner(self, reanchor: bool = True):
+        if not self.window:
+            return
+        w, h = self._dims()
+        try:
+            self.window.resize(w, h)
+            if reanchor:
+                x, y = _corner_coords(self.cfg.get("corner", "bottom-right"), w, h)
+                self.window.move(x, y)
+            _apply_win11_polish(
+                self.title,
+                bool(self.cfg.get("always_on_top", True)),
+                self.cfg.get("theme", "dark"),
+            )
+        except Exception:
+            pass
+
+    # --- JS API exposed via pywebview ---
+    def get_state(self, force: bool = False):
+        state = providers.collect_all(force=bool(force))
+        self.cfg = state["config"]
+        self.latest_state = state
+        self._maybe_resize_for_accounts(state)
+        return state
+
+    def toggle_compact(self):
+        self.cfg = providers.load_config()
+        self.cfg["compact"] = not bool(self.cfg.get("compact"))
+        providers.save_config(self.cfg)
+        self._apply_size_and_corner(reanchor=True)
+        if self.latest_state:
+            self.latest_state["config"] = self.cfg
+            return self.latest_state
+        return self.get_state(False)
+
+    def toggle_pin(self):
+        self.cfg = providers.load_config()
+        self.cfg["always_on_top"] = not bool(self.cfg.get("always_on_top", True))
+        providers.save_config(self.cfg)
+        if self.window:
+            try:
+                self.window.on_top = self.cfg["always_on_top"]
+            except Exception:
+                pass
+        _apply_win11_polish(self.title, self.cfg["always_on_top"], self.cfg.get("theme", "dark"))
+        if self.latest_state:
+            self.latest_state["config"] = self.cfg
+            return self.latest_state
+        return self.get_state(False)
+
+    def toggle_theme(self):
+        self.cfg = providers.load_config()
+        self.cfg["theme"] = "light" if self.cfg.get("theme") == "dark" else "dark"
+        providers.save_config(self.cfg)
+        if self.tray:
+            self.tray.icon = _create_tray_icon_image(self.cfg["theme"])
+        _apply_win11_polish(self.title, bool(self.cfg.get("always_on_top", True)), self.cfg["theme"])
+        if self.latest_state:
+            self.latest_state["config"] = self.cfg
+            return self.latest_state
+        return self.get_state(False)
+
+    def set_alias(self, account_id: str, new_name: str):
+        self.cfg = providers.load_config()
+        self.cfg.setdefault("aliases", {})[account_id] = new_name.strip()
+        providers.save_config(self.cfg)
+        return {"ok": True}
+
+    def start_codex_login(self):
+        if "codex" not in providers.load_config()["enabled_providers"]:
+            return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
+
+        def _on_done(res: dict):
+            if self.window:
+                try:
+                    payload = json.dumps(res, ensure_ascii=False)
+                    self.window.evaluate_js(f"window.onCodexLoginDone && window.onCodexLoginDone({payload})")
+                except Exception:
+                    pass
+            if res.get("ok"):
+                try:
+                    state = providers.collect_all(force=False)
+                    self._push_to_ui(state)
+                except Exception:
+                    pass
+
+        return providers.start_codex_login(on_complete=_on_done)
+
+    def cancel_codex_login(self):
+        return providers.cancel_codex_login()
+
+    def connect_new_codex_account(self):
+        return self.start_codex_login()
+
+    def activate_codex_account(self, account_id: str):
+        if "codex" not in providers.load_config()["enabled_providers"]:
+            return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
+        return providers.activate_codex_account(account_id)
+
+    def remove_codex_account(self, account_id: str):
+        if "codex" not in providers.load_config()["enabled_providers"]:
+            return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
+        return providers.remove_codex_account(account_id)
+
+    def hide_window(self):
+        if self.window:
+            self.visible = False
+            self.window.hide()
+        return {"ok": True}
+
+    def show_window(self):
+        if self.window:
+            self.visible = True
+            self.window.show()
+            _apply_win11_polish(self.title, bool(self.cfg.get("always_on_top", True)), self.cfg.get("theme", "dark"))
+
+    def toggle_visible(self):
+        if self.visible:
+            self.hide_window()
+        else:
+            self.show_window()
+
+    def snap_corner(self, corner: str):
+        self.cfg = providers.load_config()
+        self.cfg["corner"] = corner
+        providers.save_config(self.cfg)
+        self._apply_size_and_corner(reanchor=True)
+        self.show_window()
+
+    # --- Background polling + fast Codex auth.json watcher ---
+    def _auth_sig(self):
+        if "codex" not in self.cfg["enabled_providers"]:
+            return None
+        try:
+            st = providers.CODEX_ACTIVE_AUTH.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return None
+
+    def _poll_loop(self):
+        time.sleep(3)
+        last_poll = time.monotonic()
+        last_sig = self._auth_sig()
+        while not self.stop_event.wait(WATCH_INTERVAL_SEC):
+            now = time.monotonic()
+            sig = self._auth_sig()
+            auth_changed = sig is not None and sig != last_sig
+            if auth_changed:
+                last_sig = sig
+            if auth_changed or (now - last_poll) >= POLL_INTERVAL_SEC:
+                last_poll = now
+                try:
+                    state = providers.collect_all(force=False)
+                    self._push_to_ui(state)
+                except Exception:
+                    pass
+
+    def _start_tray(self):
+        def on_toggle(icon, item):
+            self.toggle_visible()
+
+        def on_compact(icon, item):
+            state = self.toggle_compact()
+            self._push_to_ui(state)
+
+        def on_refresh(icon, item):
+            threading.Thread(target=lambda: self._push_to_ui(providers.collect_all(force=True)), daemon=True).start()
+
+        def make_corner_cb(c):
+            return lambda icon, item: self.snap_corner(c)
+
+        def on_startup(icon, item):
+            _toggle_startup()
+
+        def on_quit(icon, item):
+            self.stop_event.set()
+            providers.cancel_codex_login()
+            try:
+                icon.stop()
+            except Exception:
+                pass
+            if self.window:
+                try:
+                    self.window.destroy()
+                except Exception:
+                    pass
+            os._exit(0)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Mostrar / Ocultar", on_toggle, default=True),
+            pystray.MenuItem("Alternar Compacto / Expandido", on_compact),
+            pystray.MenuItem("Atualizar agora", on_refresh),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Encaixar no canto",
+                pystray.Menu(
+                    pystray.MenuItem("Inferior direito", make_corner_cb("bottom-right")),
+                    pystray.MenuItem("Superior direito", make_corner_cb("top-right")),
+                    pystray.MenuItem("Inferior esquerdo", make_corner_cb("bottom-left")),
+                    pystray.MenuItem("Superior esquerdo", make_corner_cb("top-left")),
+                ),
+            ),
+            pystray.MenuItem("Iniciar com o Windows", on_startup, checked=lambda item: _is_startup_enabled()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Sair", on_quit),
+        )
+
+        self.tray = pystray.Icon("AIQuotas", _create_tray_icon_image(self.cfg.get("theme", "dark")), "AI Quotas", menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def run(self):
+        w, h = self._dims()
+        x, y = _corner_coords(self.cfg.get("corner", "bottom-right"), w, h)
+        _log(f"run() creating window at ({x},{y}) size=({w},{h}) exe={sys.executable}")
+        bg = "#111113" if self.cfg.get("theme", "dark") == "dark" else "#F5F5F7"
+        self.window = webview.create_window(
+            title=self.title,
+            url=UI_HTML.as_uri(),
+            js_api=JsApi(self),
+            width=w,
+            height=h,
+            min_size=(280, 40),
+            x=x,
+            y=y,
+            frameless=True,
+            easy_drag=False,
+            resizable=True,
+            on_top=bool(self.cfg.get("always_on_top", True)),
+            background_color=bg,
+        )
+        self.window.events.shown += lambda: _log(f"event: shown hwnd={_find_window_hwnd(self.title)}")
+        self.window.events.loaded += lambda: _log(f"event: loaded hwnd={_find_window_hwnd(self.title)}")
+        self.window.events.closing += lambda: _log("event: closing")
+        self.window.events.closed += lambda: _log("event: closed")
+
+        def on_loaded():
+            try:
+                _log("on_loaded() start")
+                time.sleep(0.15)
+                _apply_win11_polish(
+                    self.title,
+                    bool(self.cfg.get("always_on_top", True)),
+                    self.cfg.get("theme", "dark"),
+                )
+                _log(f"on_loaded() after polish hwnd={_find_window_hwnd(self.title)}")
+                self._start_tray()
+                _log("on_loaded() tray started")
+                threading.Thread(target=self._poll_loop, daemon=True).start()
+            except Exception:
+                _log("on_loaded() exception:\n" + traceback.format_exc())
+
+        try:
+            webview.start(on_loaded, gui="edgechromium", debug=False)
+            _log("webview.start() returned normally")
+        except Exception:
+            _log("webview.start() exception:\n" + traceback.format_exc())
+
+
+if __name__ == "__main__":
+    _log(f"__main__ start argv={sys.argv}")
+    mutex = _ensure_single_instance()
+    if mutex is None:
+        _log("single_instance mutex already held, exiting")
+        sys.exit(0)
+    ctrl = WidgetController()
+    ctrl.run()

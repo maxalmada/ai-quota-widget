@@ -1,0 +1,14 @@
+[
+  {
+    "id": "profile-a",
+    "label": "Conta A",
+    "primary": {"used_percent": 32},
+    "secondary": {"used_percent": 8}
+  },
+  {
+    "id": "profile-b",
+    "label": "Conta B",
+    "primary": {"used_percent": 100},
+    "secondary": {"used_percent": 64}
+  }
+]

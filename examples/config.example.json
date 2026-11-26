@@ -1,0 +1,12 @@
+{
+  "enabled_providers": [],
+  "custom_providers": {
+    "demo": {
+      "name": "Provedor de exemplo",
+      "short_label": "DEMO",
+      "file": "usage.example.json",
+      "primary_label": "Diário",
+      "secondary_label": "Mensal"
+    }
+  }
+}
