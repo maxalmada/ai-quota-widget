@@ -18,6 +18,16 @@ from datetime import datetime
 _LOG_DIR = pathlib.Path(os.environ.get("AI_QUOTA_WIDGET_HOME") or pathlib.Path.home() / ".ai-quota-widget").expanduser()
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
 _LOG_PATH = _LOG_DIR / "widget.log"
+_MAX_LOG_BYTES = 262_144
+_KEEP_LOG_BYTES = 65_536
+
+try:
+    if _LOG_PATH.exists() and _LOG_PATH.stat().st_size > _MAX_LOG_BYTES:
+        raw = _LOG_PATH.read_bytes()[-_KEEP_LOG_BYTES:]
+        nl = raw.find(b"\n")
+        _LOG_PATH.write_bytes(raw[nl + 1 :] if nl != -1 else raw)
+except Exception:
+    pass
 
 
 def _log(msg: str):
@@ -214,7 +224,7 @@ def _find_window_hwnd(title: str) -> int:
     return int(_user32.FindWindowW(None, title) or 0)
 
 
-def _apply_win11_polish(title: str, on_top: bool, theme: str = "dark"):
+def _apply_win11_polish(title: str, on_top: bool, theme: str = "dark", show: bool = True):
     hwnd = _find_window_hwnd(title)
     if not hwnd:
         return
@@ -246,10 +256,11 @@ def _apply_win11_polish(title: str, on_top: bool, theme: str = "dark"):
         pass
     try:
         flag = ctypes.wintypes.HWND(HWND_TOPMOST if on_top else HWND_NOTOPMOST)
-        _user32.ShowWindow(hwnd, SW_SHOW)
-        _user32.SetWindowPos(
-            hwnd, flag, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-        )
+        swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        if show:
+            _user32.ShowWindow(hwnd, SW_SHOW)
+            swp_flags |= SWP_SHOWWINDOW
+        _user32.SetWindowPos(hwnd, flag, 0, 0, 0, 0, swp_flags)
     except Exception:
         pass
 
@@ -408,6 +419,8 @@ class WidgetController:
 
     def _push_to_ui(self, state: dict):
         state = self._enrich_state(state)
+        if isinstance(state.get("config"), dict):
+            self.cfg = state["config"]
         self.latest_state = state
         self._maybe_resize_for_accounts(state)
         if self.window:
@@ -430,6 +443,7 @@ class WidgetController:
                 self.title,
                 bool(self.cfg.get("always_on_top", True)),
                 self.cfg.get("theme", "dark"),
+                show=self.visible,
             )
         except Exception:
             pass

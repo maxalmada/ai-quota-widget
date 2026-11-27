@@ -1030,7 +1030,7 @@
     <div class="footer expanded-only">
       <div class="best-hint" id="best-hint">
         <span class="best-dot"></span>
-        <span>Sincronizando...</span>
+        <span id="best-hint-text">Sincronizando...</span>
       </div>
       <div class="updated-at" id="updated-at">--:--</div>
     </div>
@@ -1279,6 +1279,19 @@
       const windows = group?.secondary_label ? [account.window_5h, account.window_weekly] : [account.window_5h];
       const labels = [group?.primary_label || '5h', group?.secondary_label || 'semanal'];
       if (account.stale) return {kind: 'unknown', note: 'Leitura desatualizada'};
+      if (account.monthly_blocked) {
+        const dt = Date.parse(account.monthly_reset_at);
+        let note = 'Renovação sem horário';
+        if (Number.isFinite(dt)) {
+          const resetDate = new Date(dt);
+          const today = new Date();
+          const day = resetDate.toDateString() === today.toDateString() ? '' :
+            resetDate.toLocaleDateString('pt-BR', {day:'2-digit', month:'2-digit'}) + ' ';
+          note = resetDate <= today ? 'Aguardando nova leitura' :
+            'Volta ' + day + 'às ' + resetDate.toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'});
+        }
+        return {kind: 'blocked', limit: 'Limite atingido · Mensal', note: note + ' · Mensal'};
+      }
       const blocked = windows.filter(w => Number.isFinite(w?.used_percent) && Math.round(w.used_percent) >= 100);
       if (blocked.length) {
         const windowLabel = blocked.length === 2 ? labels.join(' e ') : labels[blocked[0] === windows[0] ? 0 : 1];
@@ -1535,9 +1548,12 @@
       if (cancelBtn) cancelBtn.onclick = cancelCodexLogin;
 
       const best = ranked[0];
-      document.getElementById('best-hint').textContent = best
-        ? 'Maior saldo Codex: ' + best.label + ' (' + Math.floor(status.get(best.id).score) + '% livres)'
-        : (enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta');
+      const bestText = document.getElementById('best-hint-text');
+      if (bestText) {
+        bestText.textContent = best
+          ? 'Maior saldo Codex: ' + best.label + ' (' + Math.floor(status.get(best.id).score) + '% livres)'
+          : (enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta');
+      }
 
       if (state.updated_at) {
         const dt = new Date(state.updated_at);
@@ -1577,7 +1593,15 @@
     // Bind header controls
     const settings = document.getElementById('settings');
     settings.addEventListener('toggle', () => {
-      if (settings.matches(':popover-open')) positionMenu(settings, document.getElementById('btn-options'));
+      if (settings.matches(':popover-open')) {
+        positionMenu(settings, document.getElementById('btn-options'));
+      } else if (latestState) {
+        render(latestState);
+      }
+    });
+    const accountMenu = document.getElementById('account-menu');
+    accountMenu.addEventListener('toggle', () => {
+      if (!accountMenu.matches(':popover-open') && latestState) render(latestState);
     });
     settings.addEventListener('click', () => settings.hidePopover());
     document.getElementById('btn-refresh').onclick = () => refresh(true);

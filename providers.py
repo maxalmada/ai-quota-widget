@@ -38,6 +38,7 @@ AG_SANDBOX_HOST = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 AG_DAILY_HOST = "https://daily-cloudcode-pa.googleapis.com"
 AG_PROD_HOST = "https://cloudcode-pa.googleapis.com"
 AG_USER_AGENT = "antigravity/hub/2.10.0"
+AG_USER_AGENT_FALLBACK = "antigravity/99.0.0"
 
 # Minimum seconds between live Anthropic OAuth usage calls to avoid HTTP 429
 CLAUDE_MIN_POLL_SEC = 180
@@ -62,10 +63,39 @@ def load_json(path: pathlib.Path, default):
 
 
 def save_json(path: pathlib.Path, data):
-    ensure_dirs()
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    with _lock:
+        ensure_dirs()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+
+def _cache_set_account(cache: dict, uid: str, rec: dict):
+    with _lock:
+        cache.setdefault("accounts", {})[uid] = rec
+
+
+def _is_window_expired(window: dict | None) -> bool:
+    if not isinstance(window, dict):
+        return False
+    reset_at = window.get("reset_at")
+    if not isinstance(reset_at, str) or not reset_at:
+        return False
+    try:
+        dt = datetime.fromisoformat(reset_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return False
+        return dt <= datetime.now(timezone.utc)
+    except ValueError:
+        return False
 
 
 def default_config():
@@ -385,7 +415,7 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
             "window_5h": win5,
             "window_weekly": winw,
         }
-        cache.setdefault("accounts", {})[uid] = rec
+        _cache_set_account(cache, uid, rec)
         return rec
 
     cached = (cache.get("accounts") or {}).get(uid)
@@ -639,7 +669,9 @@ def remove_codex_account(uid: str) -> dict:
         return {"ok": False, "error": "Perfil não encontrado"}
     path, _ = entry
     try:
-        if path.parent.resolve() == CODEX_PROFILES_DIR.resolve() and path.exists():
+        if path.parent.resolve() != CODEX_PROFILES_DIR.resolve():
+            return {"ok": False, "error": "Conta gerenciada pelo T3 Code"}
+        if path.exists():
             path.unlink()
         cache = load_cache()
         if uid in (cache.get("accounts") or {}):
@@ -760,6 +792,16 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
                     timeout=10,
                 )
                 s5, sw = _gemini_summary_quotas(qs)
+                if s5 is None and sw is None and AG_USER_AGENT_FALLBACK != AG_USER_AGENT:
+                    fb_headers = dict(headers, **{"User-Agent": AG_USER_AGENT_FALLBACK})
+                    _, qs_fb = _http_json(
+                        f"{host}/v1internal:retrieveUserQuotaSummary",
+                        fb_headers,
+                        method="POST",
+                        payload={"project": proj},
+                        timeout=10,
+                    )
+                    s5, sw = _gemini_summary_quotas(qs_fb)
                 if s5 is not None:
                     win5 = s5
                 if sw is not None:
@@ -819,7 +861,7 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
             "window_5h": win5,
             "window_weekly": winw,
         }
-        cache.setdefault("accounts", {})[uid] = rec
+        _cache_set_account(cache, uid, rec)
         return rec
 
     cached = (cache.get("accounts") or {}).get(uid)
@@ -866,13 +908,17 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
     uid = "claude:default"
     sub_type = (oauth.get("subscriptionType") or "pro").capitalize()
     label = cfg.get("aliases", {}).get(uid) or f"Claude {sub_type}"
-    meta = cache.setdefault("meta", {})
-    last_ts = float(meta.get("claude_last_fetch") or 0)
-    backoff_until = float(meta.get("claude_backoff_until") or 0)
+    with _lock:
+        meta = cache.setdefault("meta", {})
+        last_ts = float(meta.get("claude_last_fetch") or 0)
+        backoff_until = float(meta.get("claude_backoff_until") or 0)
+        cached = (cache.get("accounts") or {}).get(uid)
     now = time.time()
 
-    cached = (cache.get("accounts") or {}).get(uid)
-    min_gap = CLAUDE_FORCE_MIN_SEC if force else CLAUDE_MIN_POLL_SEC
+    cached_reset_passed = bool(
+        cached and (_is_window_expired(cached.get("window_5h")) or _is_window_expired(cached.get("window_weekly")))
+    )
+    min_gap = CLAUDE_FORCE_MIN_SEC if (force or cached_reset_passed) else CLAUDE_MIN_POLL_SEC
     if cached and (now < backoff_until or (now - last_ts) < min_gap):
         out = dict(cached)
         out["label"] = label
@@ -893,11 +939,13 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
             },
             timeout=12,
         )
-        meta["claude_last_fetch"] = now
-        meta["claude_backoff_until"] = 0
+        with _lock:
+            cache.setdefault("meta", {})["claude_last_fetch"] = now
+            cache.setdefault("meta", {})["claude_backoff_until"] = 0
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            meta["claude_backoff_until"] = now + 300
+            with _lock:
+                cache.setdefault("meta", {})["claude_backoff_until"] = now + 300
             err_note = "Limite de consultas (cache)"
         elif e.code == 401:
             err_note = "Sessão expirada (rode claude /login)"
@@ -946,7 +994,7 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
             if sd_pct is not None
             else None,
         }
-        cache.setdefault("accounts", {})[uid] = rec
+        _cache_set_account(cache, uid, rec)
         return [rec]
 
     if cached:
@@ -1019,6 +1067,10 @@ def _fetch_opencode(cfg: dict, cache: dict) -> list[dict]:
         weekly = u.get("weekly") or {}
         monthly = u.get("monthly") or {}
         monthly_pct = monthly.get("percent")
+        monthly_blocked = bool(
+            (isinstance(monthly_pct, (int, float)) and round(monthly_pct) >= 100)
+            or (monthly.get("status") not in (None, "", "ok"))
+        )
         subtitle = f"Mensal: {monthly_pct}%" if monthly_pct is not None else "OpenCode Zen Go"
 
         rec = {
@@ -1030,6 +1082,8 @@ def _fetch_opencode(cfg: dict, cache: dict) -> list[dict]:
             "is_active": True,
             "stale": False,
             "status_note": "",
+            "monthly_blocked": monthly_blocked,
+            "monthly_reset_at": monthly.get("resetsAt"),
             "window_5h": {
                 "used_percent": rolling.get("percent"),
                 "reset_at": rolling.get("resetsAt"),
@@ -1045,7 +1099,7 @@ def _fetch_opencode(cfg: dict, cache: dict) -> list[dict]:
             if weekly.get("percent") is not None
             else None,
         }
-        cache.setdefault("accounts", {})[uid] = rec
+        _cache_set_account(cache, uid, rec)
         return [rec]
 
     cached = (cache.get("accounts") or {}).get(uid)
@@ -1145,15 +1199,41 @@ def _custom_sources(cfg):
     return groups, accounts
 
 
+def _discover_antigravity_dirs() -> list[pathlib.Path]:
+    if not T3_ANTIGRAVITY_ROOT.is_dir():
+        return []
+    by_email: dict[str, tuple[float, float, pathlib.Path]] = {}
+    for sub in sorted(p for p in T3_ANTIGRAVITY_ROOT.iterdir() if p.is_dir()):
+        tok_file = sub / "antigravity-acp" / "antigravity-oauth-token"
+        if not tok_file.exists():
+            continue
+        try:
+            d = json.loads(tok_file.read_text(encoding="utf-8"))
+            email = str(d.get("id_token_email") or sub.name).strip().lower()
+            tok = d.get("token") or {}
+            exp_ts = 0.0
+            exp_raw = tok.get("expiry") if isinstance(tok, dict) else None
+            if isinstance(exp_raw, str) and exp_raw:
+                try:
+                    exp_ts = datetime.fromisoformat(exp_raw.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    pass
+            mtime = tok_file.stat().st_mtime
+            prev = by_email.get(email)
+            if prev is None or (exp_ts, mtime) > (prev[0], prev[1]):
+                by_email[email] = (exp_ts, mtime, sub)
+        except Exception:
+            continue
+    return [entry[2] for entry in by_email.values()]
+
+
 def collect_all(force: bool = False) -> dict:
     cfg = load_config()
     cache = load_cache()
     enabled = cfg["enabled_providers"]
 
     codex_profiles, active_codex_id = _discover_codex_profiles() if "codex" in enabled else ({}, None)
-    ag_dirs = []
-    if "antigravity" in enabled and T3_ANTIGRAVITY_ROOT.is_dir():
-        ag_dirs = sorted(p for p in T3_ANTIGRAVITY_ROOT.iterdir() if p.is_dir())
+    ag_dirs = _discover_antigravity_dirs() if "antigravity" in enabled else []
 
     results_codex = []
     results_ag = []
