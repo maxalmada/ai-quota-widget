@@ -558,15 +558,33 @@ class WidgetController:
         self._apply_size_and_corner(reanchor=True)
         self.show_window()
 
-    # --- Background polling + fast Codex auth.json watcher ---
+    # --- Background polling + fast credential file watcher ---
     def _auth_sig(self):
-        if "codex" not in self.cfg["enabled_providers"]:
-            return None
-        try:
-            st = providers.CODEX_ACTIVE_AUTH.stat()
-            return (st.st_mtime_ns, st.st_size)
-        except Exception:
-            return None
+        enabled = self.cfg.get("enabled_providers") or []
+        parts = []
+        if "codex" in enabled:
+            try:
+                st = providers.CODEX_ACTIVE_AUTH.stat()
+                parts.append(("codex", st.st_mtime_ns, st.st_size))
+            except Exception:
+                pass
+        if "antigravity" in enabled and providers.T3_ANTIGRAVITY_ROOT.is_dir():
+            try:
+                for p in sorted(providers.T3_ANTIGRAVITY_ROOT.glob("*/antigravity-acp/antigravity-oauth-token")):
+                    try:
+                        st = p.stat()
+                        parts.append((p.parent.parent.name, st.st_mtime_ns, st.st_size))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if "claude" in enabled:
+            try:
+                st = providers.CLAUDE_CREDS.stat()
+                parts.append(("claude", st.st_mtime_ns, st.st_size))
+            except Exception:
+                pass
+        return tuple(parts) if parts else None
 
     def _poll_loop(self):
         time.sleep(3)

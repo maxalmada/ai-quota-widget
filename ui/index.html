@@ -1279,7 +1279,7 @@
       const windows = group?.secondary_label ? [account.window_5h, account.window_weekly] : [account.window_5h];
       const labels = [group?.primary_label || '5h', group?.secondary_label || 'semanal'];
       if (account.stale) return {kind: 'unknown', note: 'Leitura desatualizada'};
-      const blocked = windows.filter(w => Number.isFinite(w?.used_percent) && w.used_percent >= 100);
+      const blocked = windows.filter(w => Number.isFinite(w?.used_percent) && Math.round(w.used_percent) >= 100);
       if (blocked.length) {
         const windowLabel = blocked.length === 2 ? labels.join(' e ') : labels[blocked[0] === windows[0] ? 0 : 1];
         const limit = 'Limite atingido · ' + windowLabel;

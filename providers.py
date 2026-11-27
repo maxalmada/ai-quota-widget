@@ -35,7 +35,9 @@ OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
 AG_SANDBOX_HOST = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+AG_DAILY_HOST = "https://daily-cloudcode-pa.googleapis.com"
 AG_PROD_HOST = "https://cloudcode-pa.googleapis.com"
+AG_USER_AGENT = "antigravity/hub/2.10.0"
 
 # Minimum seconds between live Anthropic OAuth usage calls to avoid HTTP 429
 CLAUDE_MIN_POLL_SEC = 180
@@ -652,30 +654,61 @@ def remove_codex_account(uid: str) -> dict:
 # 2. GOOGLE AI PRO / ANTIGRAVITY
 # ---------------------------------------------------------------------------
 
-def _gemini_weekly_quota(summary: dict) -> dict | None:
-    quotas = []
+def _extract_remaining_fraction(bucket: dict, reset_at: str | None) -> float | None:
+    remaining_data = bucket.get("remaining")
+    if not isinstance(remaining_data, dict):
+        remaining_data = {}
+    remaining = bucket.get("remainingFraction", remaining_data.get("remainingFraction"))
+    if remaining is None:
+        # Proto3 JSON omits 0.0; when resetTime is present, an omitted fraction means 0% remaining (100% used).
+        return 0.0 if reset_at else None
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+        return None
+    return float(remaining)
+
+
+def _gemini_summary_quotas(summary: dict) -> tuple[dict | None, dict | None]:
+    quotas_5h = []
+    quotas_weekly = []
     for group in summary.get("groups") or []:
         name = str(group.get("displayName") or "")
         for bucket in group.get("buckets") or []:
             bucket_id = str(bucket.get("bucketId") or "").lower()
-            if bucket.get("window") != "weekly" or bucket_id.startswith("3p-"):
+            window = str(bucket.get("window") or "").lower()
+            if window not in ("5h", "weekly") or bucket_id.startswith("3p-"):
                 continue
             if "gemini" not in name.lower() and not bucket_id.startswith("gemini-"):
                 continue
             remaining_data = bucket.get("remaining")
             if not isinstance(remaining_data, dict):
                 remaining_data = {}
-            remaining = bucket.get("remainingFraction", remaining_data.get("remainingFraction"))
-            if type(remaining) not in (int, float) or not 0 <= remaining <= 1:
+            reset_at = bucket.get("resetTime") or remaining_data.get("resetTime")
+            remaining = _extract_remaining_fraction(bucket, reset_at)
+            if remaining is None:
                 continue
-            used = round((1 - remaining) * 100, 1)
-            quotas.append({
-                "used_percent": used,
-                "reset_at": bucket.get("resetTime") or remaining_data.get("resetTime"),
-                "tooltip": f"{name or 'Gemini'} semanal: {used:.0f}% usado",
-                "source": "gemini-weekly",
-            })
-    return max(quotas, key=lambda quota: quota["used_percent"], default=None)
+            used = round(max(0.0, min(100.0, (1.0 - remaining) * 100.0)), 1)
+            if window == "5h":
+                quotas_5h.append({
+                    "used_percent": used,
+                    "reset_at": reset_at,
+                    "tooltip": f"{name or 'Gemini'} 5h: {used:.0f}% usado",
+                    "source": "gemini-5h",
+                })
+            else:
+                quotas_weekly.append({
+                    "used_percent": used,
+                    "reset_at": reset_at,
+                    "tooltip": f"{name or 'Gemini'} semanal: {used:.0f}% usado",
+                    "source": "gemini-weekly",
+                })
+    win5 = max(quotas_5h, key=lambda q: q["used_percent"], default=None)
+    winw = max(quotas_weekly, key=lambda q: q["used_percent"], default=None)
+    return win5, winw
+
+
+def _gemini_weekly_quota(summary: dict) -> dict | None:
+    _, winw = _gemini_summary_quotas(summary)
+    return winw
 
 
 def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dict | None:
@@ -699,46 +732,25 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
     headers = {
         "Authorization": f"Bearer {access}",
         "Content-Type": "application/json",
-        "User-Agent": "antigravity/1.0",
+        "User-Agent": AG_USER_AGENT,
     }
 
     win5 = None
     winw = None
     err_note = None
 
-    try:
-        _, lc = _http_json(
-            f"{AG_SANDBOX_HOST}/v1internal:loadCodeAssist",
-            headers,
-            method="POST",
-            payload={"metadata": {"ideType": "ANTIGRAVITY"}},
-            timeout=10,
-        )
-        proj = lc.get("cloudaicompanionProject") or "aicode-consumers"
+    # Antigravity tracks real Gemini usage on the daily hosts; AG_PROD_HOST returns unused placeholder quotas.
+    for host in (AG_SANDBOX_HOST, AG_DAILY_HOST):
+        try:
+            _, lc = _http_json(
+                f"{host}/v1internal:loadCodeAssist",
+                headers,
+                method="POST",
+                payload={"metadata": {"ideType": "ANTIGRAVITY"}},
+                timeout=10,
+            )
+            proj = lc.get("cloudaicompanionProject") or "aicode-consumers"
 
-        # 5h rolling quota for Gemini models (live in sandbox host)
-        _, rq = _http_json(
-            f"{AG_SANDBOX_HOST}/v1internal:retrieveUserQuota",
-            headers,
-            method="POST",
-            payload={"project": proj},
-            timeout=10,
-        )
-        gemini_buckets = [
-            b
-            for b in (rq.get("buckets") or [])
-            if str(b.get("modelId", "")).startswith("gemini-") and b.get("remainingFraction") is not None
-        ]
-        if gemini_buckets:
-            worst = min(gemini_buckets, key=lambda b: float(b["remainingFraction"]))
-            used = round((1.0 - float(worst["remainingFraction"])) * 100.0, 1)
-            win5 = {
-                "used_percent": used,
-                "reset_at": worst.get("resetTime"),
-                "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
-            }
-
-        for host in (AG_PROD_HOST, AG_SANDBOX_HOST):
             try:
                 _, qs = _http_json(
                     f"{host}/v1internal:retrieveUserQuotaSummary",
@@ -747,18 +759,52 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
                     payload={"project": proj},
                     timeout=10,
                 )
-                winw = _gemini_weekly_quota(qs)
-                if winw:
-                    break
+                s5, sw = _gemini_summary_quotas(qs)
+                if s5 is not None:
+                    win5 = s5
+                if sw is not None:
+                    winw = sw
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    raise
             except Exception:
-                continue
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            err_note = "Abra esta conta no T3 para renovar"
-        else:
+                pass
+
+            # Fallback to per-model 5h buckets if summary did not return gemini-5h
+            if win5 is None:
+                _, rq = _http_json(
+                    f"{host}/v1internal:retrieveUserQuota",
+                    headers,
+                    method="POST",
+                    payload={"project": proj},
+                    timeout=10,
+                )
+                gemini_buckets = []
+                for b in rq.get("buckets") or []:
+                    if not str(b.get("modelId", "")).startswith("gemini-"):
+                        continue
+                    rem = _extract_remaining_fraction(b, b.get("resetTime"))
+                    if rem is not None:
+                        gemini_buckets.append((rem, b))
+                if gemini_buckets:
+                    rem, worst = min(gemini_buckets, key=lambda item: item[0])
+                    used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
+                    win5 = {
+                        "used_percent": used,
+                        "reset_at": worst.get("resetTime"),
+                        "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
+                    }
+
+            if win5 is not None or winw is not None:
+                err_note = None
+                break
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                err_note = "Abra esta conta no T3 para renovar"
+                break
             err_note = f"HTTP {e.code}"
-    except Exception:
-        err_note = "Sem conexão"
+        except Exception:
+            err_note = "Sem conexão"
 
     if win5 is not None or winw is not None:
         rec = {
@@ -863,6 +909,19 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
     if data:
         fh = data.get("five_hour") or {}
         sd = data.get("seven_day") or {}
+        fh_pct = fh.get("utilization")
+        fh_rst = fh.get("resets_at")
+        sd_pct = sd.get("utilization")
+        sd_rst = sd.get("resets_at")
+        for lim in data.get("limits") or []:
+            if not isinstance(lim, dict):
+                continue
+            if fh_pct is None and (lim.get("kind") == "session" or lim.get("group") == "session"):
+                fh_pct = lim.get("percent")
+                fh_rst = lim.get("resets_at")
+            elif sd_pct is None and lim.get("kind") == "weekly_all":
+                sd_pct = lim.get("percent")
+                sd_rst = lim.get("resets_at")
         rec = {
             "id": uid,
             "provider": "claude",
@@ -873,18 +932,18 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
             "stale": False,
             "status_note": "",
             "window_5h": {
-                "used_percent": fh.get("utilization"),
-                "reset_at": fh.get("resets_at"),
-                "tooltip": f"Sessão 5h: {fh.get('utilization')}%",
+                "used_percent": fh_pct,
+                "reset_at": fh_rst,
+                "tooltip": f"Sessão 5h: {fh_pct}%",
             }
-            if fh.get("utilization") is not None
+            if fh_pct is not None
             else None,
             "window_weekly": {
-                "used_percent": sd.get("utilization"),
-                "reset_at": sd.get("resets_at"),
-                "tooltip": f"Semanal 7d: {sd.get('utilization')}%",
+                "used_percent": sd_pct,
+                "reset_at": sd_rst,
+                "tooltip": f"Semanal 7d: {sd_pct}%",
             }
-            if sd.get("utilization") is not None
+            if sd_pct is not None
             else None,
         }
         cache.setdefault("accounts", {})[uid] = rec
