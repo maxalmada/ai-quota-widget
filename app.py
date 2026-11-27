@@ -1,8 +1,10 @@
 import ctypes
 import ctypes.wintypes
+import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import threading
@@ -281,21 +283,59 @@ def _startup_command() -> str:
     return f'"{pyw_cmd}" "{BASE_DIR / "app.py"}"'
 
 
-def _has_registry_startup() -> bool:
+def _registry_startup_value() -> str | None:
     if winreg is None:
-        return False
+        return None
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, RUN_REG_NAME)
-            return bool(isinstance(value, str) and value.strip())
+            return value.strip() if isinstance(value, str) and value.strip() else None
     except FileNotFoundError:
-        return False
+        return None
+    except Exception:
+        return None
+
+
+def _same_path(a: str, b: pathlib.Path) -> bool:
+    try:
+        return os.path.normcase(str(pathlib.Path(a).resolve())) == os.path.normcase(str(b.resolve()))
     except Exception:
         return False
 
 
+def _command_targets_this_app(command: str) -> bool:
+    """True when a startup command would launch THIS checkout's app.py with an interpreter that exists.
+    A value left by a moved or deleted project folder points elsewhere and silently does nothing at logon."""
+    app_py = BASE_DIR / "app.py"
+    quoted = [part for part in re.findall(r'"+([^"]+)"+', command) if part.strip()]
+    if len(quoted) >= 2:
+        exe, script = quoted[0], quoted[1]
+        return pathlib.Path(exe).exists() and _same_path(script, app_py)
+    return os.path.normcase(command.strip()) == os.path.normcase(_startup_command())
+
+
+def _startup_status() -> str:
+    """'on' (launches this copy), 'stale' (an entry exists but points to another or missing path) or 'off'."""
+    found = False
+    value = _registry_startup_value()
+    if value:
+        found = True
+        if _command_targets_this_app(value):
+            return "on"
+    if STARTUP_LINK.exists():
+        found = True
+        try:
+            text = STARTUP_LINK.read_text(encoding="mbcs", errors="ignore")
+            run_lines = [ln for ln in text.splitlines() if ".Run " in ln]
+            if run_lines and _command_targets_this_app(run_lines[0]):
+                return "on"
+        except Exception:
+            pass
+    return "stale" if found else "off"
+
+
 def _is_startup_enabled() -> bool:
-    return _has_registry_startup() or STARTUP_LINK.exists()
+    return _startup_status() == "on"
 
 
 def _set_startup(enabled: bool) -> dict:
@@ -331,7 +371,8 @@ def _set_startup(enabled: bool) -> dict:
 
 
 def _toggle_startup() -> dict:
-    return _set_startup(not _is_startup_enabled())
+    # A stale entry counts as off: toggling rewrites it to point at this copy.
+    return _set_startup(_startup_status() != "on")
 
 
 class JsApi:
@@ -414,7 +455,9 @@ class WidgetController:
                 self._apply_size_and_corner(reanchor=True)
 
     def _enrich_state(self, state: dict) -> dict:
-        state["startup_enabled"] = _is_startup_enabled()
+        status = _startup_status()
+        state["startup_status"] = status
+        state["startup_enabled"] = status == "on"
         return state
 
     def _push_to_ui(self, state: dict):
@@ -573,6 +616,27 @@ class WidgetController:
         self.show_window()
 
     # --- Background polling + fast credential file watcher ---
+    def _opencode_key_sig(self):
+        """OpenCode keeps chats and credentials in one SQLite file that changes on every message, so its
+        mtime alone would refresh the widget nonstop. Re-read the key only when the file changes and
+        report a change only when the key itself changes (login, logout, new key)."""
+        stamp = []
+        for suffix in ("", "-wal"):
+            try:
+                st = pathlib.Path(str(providers.OPENCODE_DB) + suffix).stat()
+                stamp.append((st.st_mtime_ns, st.st_size))
+            except Exception:
+                stamp.append(None)
+        stamp = tuple(stamp)
+        if stamp == (None, None):
+            self._oc_stamp, self._oc_sig = stamp, None
+            return None
+        if stamp != getattr(self, "_oc_stamp", None):
+            key = providers._read_opencode_go_key()
+            self._oc_stamp = stamp
+            self._oc_sig = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else "none"
+        return getattr(self, "_oc_sig", None)
+
     def _auth_sig(self):
         enabled = self.cfg.get("enabled_providers") or []
         parts = []
@@ -582,6 +646,20 @@ class WidgetController:
                 parts.append(("codex", st.st_mtime_ns, st.st_size))
             except Exception:
                 pass
+            if providers.T3_CODEX_ROOT.is_dir():
+                try:
+                    for p in sorted(providers.T3_CODEX_ROOT.glob("*/shadow/auth.json")):
+                        try:
+                            st = p.stat()
+                            parts.append(("t3codex:" + p.parent.parent.name, st.st_mtime_ns, st.st_size))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        if "opencode" in enabled:
+            oc = self._opencode_key_sig()
+            if oc is not None:
+                parts.append(("opencode", oc))
         if "antigravity" in enabled and providers.T3_ANTIGRAVITY_ROOT.is_dir():
             try:
                 for p in sorted(providers.T3_ANTIGRAVITY_ROOT.glob("*/antigravity-acp/antigravity-oauth-token")):

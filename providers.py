@@ -46,6 +46,9 @@ CLAUDE_FORCE_MIN_SEC = 35
 BUILTIN_PROVIDERS = ("codex", "antigravity", "claude", "opencode")
 
 _lock = threading.RLock()
+# Serializes whole refresh cycles: concurrent cycles would spend the same single-use Codex refresh
+# token twice and overwrite each other's cache (losing the Claude poll timestamp).
+_collect_lock = threading.RLock()
 
 
 def ensure_dirs():
@@ -249,10 +252,52 @@ def sync_active_codex_profile() -> str | None:
         return None
 
 
+def _codex_auth_files() -> list[pathlib.Path]:
+    files = [CODEX_ACTIVE_AUTH]
+    files.extend(CODEX_PROFILES_DIR.glob("*.json"))
+    if T3_CODEX_ROOT.exists():
+        files.extend(T3_CODEX_ROOT.glob("*/shadow/auth.json"))
+    return files
+
+
+def _propagate_codex_tokens(old_refresh_token: str, new_tokens: dict, last_refresh: str, skip: pathlib.Path):
+    """OpenAI refresh tokens are single-use. After rotating one, every other auth file that still holds
+    the old refresh token (Codex CLI's auth.json, T3 shadow copies, our profiles) must receive the new
+    tokens, otherwise the owner of that file is logged out on its next refresh."""
+    try:
+        skip_resolved = skip.resolve()
+    except Exception:
+        skip_resolved = skip
+    for p in _codex_auth_files():
+        try:
+            if not p.exists() or p.resolve() == skip_resolved:
+                continue
+            d = load_json(p, None)
+            if not isinstance(d, dict):
+                continue
+            toks = d.get("tokens") or {}
+            if toks.get("refresh_token") != old_refresh_token:
+                continue
+            updated = dict(d)
+            updated["tokens"] = {**toks, **new_tokens}
+            updated["last_refresh"] = last_refresh
+            save_json(p, updated)
+        except Exception:
+            continue
+
+
 def _refresh_codex_token(profile_path: pathlib.Path, auth_data: dict) -> dict | None:
     refresh_token = (auth_data.get("tokens") or {}).get("refresh_token")
     if not refresh_token:
         return None
+    # Another process (Codex CLI, T3) may have rotated this token after we read it: reuse its result
+    # instead of spending the old refresh token, which would be rejected as reused.
+    on_disk = load_json(profile_path, None)
+    if isinstance(on_disk, dict):
+        disk_rt = (on_disk.get("tokens") or {}).get("refresh_token")
+        disk_exp = _extract_codex_meta(on_disk).get("exp") or 0
+        if disk_rt and disk_rt != refresh_token and disk_exp > (_extract_codex_meta(auth_data).get("exp") or 0):
+            return on_disk
     body = urllib.parse.urlencode(
         {
             "grant_type": "refresh_token",
@@ -280,6 +325,8 @@ def _refresh_codex_token(profile_path: pathlib.Path, auth_data: dict) -> dict | 
         updated["tokens"] = toks
         updated["last_refresh"] = datetime.now(timezone.utc).isoformat()
         save_json(profile_path, updated)
+        rotated = {k: toks[k] for k in ("access_token", "refresh_token", "id_token") if toks.get(k)}
+        _propagate_codex_tokens(refresh_token, rotated, updated["last_refresh"], profile_path)
         return updated
     except Exception:
         return None
@@ -641,6 +688,11 @@ def connect_new_codex_account() -> dict:
 
 def activate_codex_account(uid: str) -> dict:
     """Copy a saved codex profile to ~/.codex/auth.json for 1-click switching."""
+    with _collect_lock:
+        return _activate_codex_account(uid)
+
+
+def _activate_codex_account(uid: str) -> dict:
     raw_id = uid.removeprefix("codex:")
     profiles, _ = _discover_codex_profiles()
     entry = profiles.get(raw_id)
@@ -660,6 +712,11 @@ def activate_codex_account(uid: str) -> dict:
 
 def remove_codex_account(uid: str) -> dict:
     """Remove a saved inactive Codex profile from codex-profiles."""
+    with _collect_lock:
+        return _remove_codex_account(uid)
+
+
+def _remove_codex_account(uid: str) -> dict:
     raw_id = uid.removeprefix("codex:")
     profiles, active_key = _discover_codex_profiles()
     if raw_id == active_key:
@@ -759,7 +816,28 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
     access = tok.get("access_token") if isinstance(tok, dict) else None
 
     if not access:
-        return None
+        # The account is still signed in on T3 but its token file carries no usable access token:
+        # keep it visible (last reading, if any) instead of dropping it from the list.
+        note = "Sem token (abra esta conta no T3)"
+        cached = (cache.get("accounts") or {}).get(uid)
+        if cached:
+            out = dict(cached)
+            out["label"] = label
+            out["stale"] = True
+            out["status_note"] = note
+            return out
+        return {
+            "id": uid,
+            "provider": "antigravity",
+            "label": label,
+            "email": email,
+            "subtitle": _short_email(email),
+            "is_active": False,
+            "stale": True,
+            "status_note": note,
+            "window_5h": None,
+            "window_weekly": None,
+        }
 
     headers = {
         "Authorization": f"Bearer {access}",
@@ -911,21 +989,52 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
     with _lock:
         meta = cache.setdefault("meta", {})
         last_ts = float(meta.get("claude_last_fetch") or 0)
+        # Throttle on every attempt, not only on successes: a failing endpoint (401/5xx) was
+        # otherwise hit on every 60 s poll, which is exactly what earns the 429.
+        last_try = max(last_ts, float(meta.get("claude_last_attempt") or 0))
+        last_err = str(meta.get("claude_last_error") or "")
         backoff_until = float(meta.get("claude_backoff_until") or 0)
         cached = (cache.get("accounts") or {}).get(uid)
     now = time.time()
+
+    def _served(note: str = "") -> list[dict]:
+        if cached:
+            out = dict(cached)
+            out["label"] = label
+            if note:
+                out["stale"] = True
+                out["status_note"] = note
+            return [out]
+        return [{
+            "id": uid,
+            "provider": "claude",
+            "label": label,
+            "email": "",
+            "subtitle": f"Plano {sub_type}",
+            "is_active": True,
+            "stale": True,
+            "status_note": note or "Sem dados",
+            "window_5h": None,
+            "window_weekly": None,
+        }]
+
+    # Claude Code renews its own access token when it runs; with an expired one the API only returns 401.
+    # The credentials watcher in app.py refreshes the widget as soon as Claude Code rewrites the file.
+    expires_ms = oauth.get("expiresAt")
+    if isinstance(expires_ms, (int, float)) and expires_ms / 1000 < now:
+        return _served("Token vencido (abra o Claude Code)")
 
     cached_reset_passed = bool(
         cached and (_is_window_expired(cached.get("window_5h")) or _is_window_expired(cached.get("window_weekly")))
     )
     min_gap = CLAUDE_FORCE_MIN_SEC if (force or cached_reset_passed) else CLAUDE_MIN_POLL_SEC
-    if cached and (now < backoff_until or (now - last_ts) < min_gap):
-        out = dict(cached)
-        out["label"] = label
-        if now < backoff_until:
-            out["stale"] = True
-            out["status_note"] = "Limite de consultas (cache)"
-        return [out]
+    if now < backoff_until:
+        return _served("Limite de consultas (cache)")
+    if (now - last_try) < min_gap:
+        return _served(last_err)
+
+    with _lock:
+        cache.setdefault("meta", {})["claude_last_attempt"] = now
 
     err_note = None
     data = None
@@ -948,11 +1057,13 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
                 cache.setdefault("meta", {})["claude_backoff_until"] = now + 300
             err_note = "Limite de consultas (cache)"
         elif e.code == 401:
-            err_note = "Sessão expirada (rode claude /login)"
+            err_note = "Sessão expirada (abra o Claude Code)"
         else:
             err_note = f"HTTP {e.code}"
     except Exception:
         err_note = "Sem conexão"
+    with _lock:
+        cache.setdefault("meta", {})["claude_last_error"] = "" if data else (err_note or "")
 
     if data:
         fh = data.get("five_hour") or {}
@@ -1228,6 +1339,11 @@ def _discover_antigravity_dirs() -> list[pathlib.Path]:
 
 
 def collect_all(force: bool = False) -> dict:
+    with _collect_lock:
+        return _collect_all(force)
+
+
+def _collect_all(force: bool = False) -> dict:
     cfg = load_config()
     cache = load_cache()
     enabled = cfg["enabled_providers"]

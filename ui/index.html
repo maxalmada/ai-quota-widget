@@ -963,6 +963,9 @@
     .menu-toggle[aria-checked="true"] .menu-pill {
       background: var(--ok-soft); color: var(--ok-text);
     }
+    .menu-toggle.stale .menu-pill {
+      background: var(--warn-soft); color: var(--warn-text);
+    }
     .acct-controls { grid-column: 1 / -1; padding-left: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
     .acct-options { grid-column: 4; grid-row: 1; padding: 0; width: 20px; height: 22px; border-radius: 5px; font: inherit; color: var(--text-secondary); background: transparent; border: 0; cursor: pointer; }
     .acct-options:hover, .acct-options:focus-visible { background: var(--surface-hover); color: var(--text); }
@@ -1333,9 +1336,12 @@
       document.body.classList.toggle('compact', Boolean(state.config?.compact));
       document.getElementById('btn-pin').textContent = state.config?.always_on_top ? 'Desafixar do topo' : 'Fixar no topo';
       const startupEnabled = Boolean(state.startup_enabled);
+      const startupStale = state.startup_status === 'stale';
       const startupBtn = document.getElementById('btn-startup');
       startupBtn.setAttribute('aria-checked', String(startupEnabled));
-      document.getElementById('startup-state').textContent = startupEnabled ? 'Ativo' : 'Inativo';
+      startupBtn.classList.toggle('stale', startupStale);
+      startupBtn.title = startupStale ? 'A entrada de inicialização aponta para outra pasta. Clique para corrigir.' : '';
+      document.getElementById('startup-state').textContent = startupEnabled ? 'Ativo' : (startupStale ? 'Corrigir' : 'Inativo');
 
       const accounts = state.accounts || [];
       const nativeGroups = [
