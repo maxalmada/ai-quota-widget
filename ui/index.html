@@ -952,6 +952,17 @@
     }
     .menu-panel button:hover, .menu-panel button:focus-visible { background: var(--surface-hover); }
     .menu-panel button[hidden] { display: none; }
+    .menu-panel button.menu-toggle {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      white-space: nowrap;
+    }
+    .menu-pill {
+      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      background: var(--track); color: var(--text-secondary);
+    }
+    .menu-toggle[aria-checked="true"] .menu-pill {
+      background: var(--ok-soft); color: var(--ok-text);
+    }
     .acct-controls { grid-column: 1 / -1; padding-left: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
     .acct-options { grid-column: 4; grid-row: 1; padding: 0; width: 20px; height: 22px; border-radius: 5px; font: inherit; color: var(--text-secondary); background: transparent; border: 0; cursor: pointer; }
     .acct-options:hover, .acct-options:focus-visible { background: var(--surface-hover); color: var(--text); }
@@ -1028,6 +1039,10 @@
   <div popover id="settings" class="menu-panel">
     <button id="btn-theme">Alternar tema</button>
     <button id="btn-pin">Fixar no topo</button>
+    <button id="btn-startup" class="menu-toggle" role="menuitemcheckbox" aria-checked="false">
+      <span>Iniciar com o Windows</span>
+      <span class="menu-pill" id="startup-state">Inativo</span>
+    </button>
     <button id="btn-hide">Ocultar na bandeja</button>
   </div>
   <div popover id="account-menu" class="menu-panel">
@@ -1304,6 +1319,10 @@
       document.getElementById('btn-theme').textContent = theme === 'light' ? 'Usar tema escuro' : 'Usar tema claro';
       document.body.classList.toggle('compact', Boolean(state.config?.compact));
       document.getElementById('btn-pin').textContent = state.config?.always_on_top ? 'Desafixar do topo' : 'Fixar no topo';
+      const startupEnabled = Boolean(state.startup_enabled);
+      const startupBtn = document.getElementById('btn-startup');
+      startupBtn.setAttribute('aria-checked', String(startupEnabled));
+      document.getElementById('startup-state').textContent = startupEnabled ? 'Ativo' : 'Inativo';
 
       const accounts = state.accounts || [];
       const nativeGroups = [
@@ -1574,6 +1593,16 @@
       if (!window.pywebview?.api) return;
       const state = await window.pywebview.api.toggle_theme();
       render(state);
+    };
+    document.getElementById('btn-startup').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_startup();
+      render(state);
+      if (state?.error) {
+        showToast('Erro ao alterar inicialização com o Windows');
+        return;
+      }
+      showToast(state.startup_enabled ? 'Inicialização com o Windows ativada' : 'Inicialização com o Windows desativada');
     };
     document.getElementById('btn-hide').onclick = async () => {
       if (!window.pywebview?.api) return;

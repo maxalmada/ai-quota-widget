@@ -3,9 +3,14 @@ import ctypes.wintypes
 import json
 import os
 import pathlib
+import shutil
 import sys
 import threading
 import time
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 import traceback
 from datetime import datetime
@@ -40,6 +45,9 @@ import providers
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 UI_HTML = BASE_DIR / "ui" / "index.html"
 VBS_LAUNCHER = BASE_DIR / "iniciar-widget.vbs"
+APP_USER_MODEL_ID = "MaxAlmada.AIQuotasWidget"
+RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_REG_NAME = "AIQuotasWidget"
 STARTUP_LINK = (
     pathlib.Path(os.environ.get("APPDATA", ""))
     / "Microsoft"
@@ -71,6 +79,15 @@ SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SW_SHOW = 5
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+SM_CXICON = 11
+SM_CYICON = 12
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 
 
 def _ensure_single_instance():
@@ -111,6 +128,29 @@ _user32.SetWindowPos.argtypes = [
     ctypes.c_int,
     ctypes.c_uint,
 ]
+_user32.LoadImageW.argtypes = [
+    ctypes.wintypes.HINSTANCE,
+    ctypes.wintypes.LPCWSTR,
+    ctypes.c_uint,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint,
+]
+_user32.LoadImageW.restype = ctypes.wintypes.HANDLE
+_user32.SendMessageW.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.c_uint,
+    ctypes.wintypes.WPARAM,
+    ctypes.wintypes.LPARAM,
+]
+_user32.SendMessageW.restype = ctypes.wintypes.LPARAM
+_user32.DestroyIcon.argtypes = [ctypes.wintypes.HICON]
+_user32.DestroyIcon.restype = ctypes.wintypes.BOOL
+_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_user32.GetSystemMetrics.restype = ctypes.c_int
+_shell32 = ctypes.WinDLL("shell32")
+_shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.wintypes.LPCWSTR]
+_shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
 _dwmapi = ctypes.WinDLL("dwmapi")
 _dwmapi.DwmSetWindowAttribute.argtypes = [
     ctypes.wintypes.HWND,
@@ -118,6 +158,56 @@ _dwmapi.DwmSetWindowAttribute.argtypes = [
     ctypes.c_void_p,
     ctypes.wintypes.DWORD,
 ]
+
+
+_window_icon_handles: list[int] = []
+_window_icon_state: tuple[int | None, str | None] = (None, None)
+
+
+def _set_app_user_model_id():
+    try:
+        _shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _icon_path(theme: str) -> pathlib.Path:
+    filename = "app-light.ico" if theme == "light" else "app-dark.ico"
+    return UI_HTML.with_name(filename)
+
+
+def _apply_window_icon(hwnd: int, theme: str):
+    global _window_icon_handles, _window_icon_state
+    if not hwnd or _window_icon_state == (hwnd, theme):
+        return
+    ico = _icon_path(theme)
+    if not ico.exists():
+        return
+    try:
+        big_w = _user32.GetSystemMetrics(SM_CXICON) or 32
+        big_h = _user32.GetSystemMetrics(SM_CYICON) or 32
+        small_w = _user32.GetSystemMetrics(SM_CXSMICON) or 16
+        small_h = _user32.GetSystemMetrics(SM_CYSMICON) or 16
+        h_big = _user32.LoadImageW(None, str(ico), IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE)
+        h_small = _user32.LoadImageW(None, str(ico), IMAGE_ICON, small_w, small_h, LR_LOADFROMFILE)
+        new_handles = []
+        if h_big:
+            _user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+            new_handles.append(h_big)
+        if h_small:
+            _user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+            new_handles.append(h_small)
+        if new_handles:
+            old_handles = _window_icon_handles
+            _window_icon_handles = new_handles
+            _window_icon_state = (hwnd, theme)
+            for h in old_handles:
+                try:
+                    _user32.DestroyIcon(h)
+                except Exception:
+                    pass
+    except Exception as exc:
+        _log(f"_apply_window_icon({theme}) failed: {exc}")
 
 
 def _find_window_hwnd(title: str) -> int:
@@ -128,6 +218,7 @@ def _apply_win11_polish(title: str, on_top: bool, theme: str = "dark"):
     hwnd = _find_window_hwnd(title)
     if not hwnd:
         return
+    _apply_window_icon(hwnd, theme)
     try:
         pref = ctypes.c_int(DWMWCP_ROUND)
         _dwmapi.DwmSetWindowAttribute(
@@ -169,29 +260,67 @@ def _create_tray_icon_image(theme: str) -> Image.Image:
         return icon.copy()
 
 
-def _is_startup_enabled() -> bool:
-    return STARTUP_LINK.exists()
-
-
-def _toggle_startup():
-    if STARTUP_LINK.exists():
-        try:
-            STARTUP_LINK.unlink()
-        except Exception:
-            pass
+def _startup_command() -> str:
+    venv_pyw = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
+    if venv_pyw.exists():
+        pyw_cmd = str(venv_pyw)
     else:
-        try:
-            STARTUP_LINK.parent.mkdir(parents=True, exist_ok=True)
-            pyw = pathlib.Path(sys.executable).with_name("pythonw.exe")
-            pyw_cmd = str(pyw) if pyw.exists() else "pythonw.exe"
-            content = (
-                'Set WshShell = CreateObject("WScript.Shell")\n'
-                f'WshShell.CurrentDirectory = "{BASE_DIR}"\n'
-                f'WshShell.Run """{pyw_cmd}"" ""{BASE_DIR / "app.py"}""", 1, False\n'
-            )
-            STARTUP_LINK.write_text(content, encoding="utf-8")
-        except Exception:
-            pass
+        sibling_pyw = pathlib.Path(sys.executable).with_name("pythonw.exe")
+        pyw_cmd = str(sibling_pyw) if sibling_pyw.exists() else (shutil.which("pythonw.exe") or sys.executable)
+    return f'"{pyw_cmd}" "{BASE_DIR / "app.py"}"'
+
+
+def _has_registry_startup() -> bool:
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_REG_NAME)
+            return bool(isinstance(value, str) and value.strip())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def _is_startup_enabled() -> bool:
+    return _has_registry_startup() or STARTUP_LINK.exists()
+
+
+def _set_startup(enabled: bool) -> dict:
+    try:
+        if enabled:
+            if winreg is not None:
+                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.SetValueEx(key, RUN_REG_NAME, 0, winreg.REG_SZ, _startup_command())
+                if STARTUP_LINK.exists():
+                    STARTUP_LINK.unlink(missing_ok=True)
+            else:
+                STARTUP_LINK.parent.mkdir(parents=True, exist_ok=True)
+                pyw_cmd = pathlib.Path(sys.executable).with_name("pythonw.exe")
+                cmd = str(pyw_cmd) if pyw_cmd.exists() else "pythonw.exe"
+                content = (
+                    'Set WshShell = CreateObject("WScript.Shell")\n'
+                    f'WshShell.CurrentDirectory = "{BASE_DIR}"\n'
+                    f'WshShell.Run """{cmd}"" ""{BASE_DIR / "app.py"}""", 1, False\n'
+                )
+                STARTUP_LINK.write_text(content, encoding="mbcs")
+        else:
+            if winreg is not None:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                        winreg.DeleteValue(key, RUN_REG_NAME)
+                except FileNotFoundError:
+                    pass
+            STARTUP_LINK.unlink(missing_ok=True)
+        return {"ok": True, "enabled": _is_startup_enabled()}
+    except Exception as exc:
+        _log(f"_set_startup({enabled}) failed: {exc}")
+        return {"ok": False, "enabled": _is_startup_enabled(), "error": str(exc)}
+
+
+def _toggle_startup() -> dict:
+    return _set_startup(not _is_startup_enabled())
 
 
 class JsApi:
@@ -211,6 +340,9 @@ class JsApi:
 
     def toggle_theme(self):
         return self._ctrl.toggle_theme()
+
+    def toggle_startup(self):
+        return self._ctrl.toggle_startup()
 
     def set_alias(self, account_id: str, new_name: str):
         return self._ctrl.set_alias(account_id, new_name)
@@ -270,7 +402,12 @@ class WidgetController:
             if not self.cfg.get("compact"):
                 self._apply_size_and_corner(reanchor=True)
 
+    def _enrich_state(self, state: dict) -> dict:
+        state["startup_enabled"] = _is_startup_enabled()
+        return state
+
     def _push_to_ui(self, state: dict):
+        state = self._enrich_state(state)
         self.latest_state = state
         self._maybe_resize_for_accounts(state)
         if self.window:
@@ -299,7 +436,7 @@ class WidgetController:
 
     # --- JS API exposed via pywebview ---
     def get_state(self, force: bool = False):
-        state = providers.collect_all(force=bool(force))
+        state = self._enrich_state(providers.collect_all(force=bool(force)))
         self.cfg = state["config"]
         self.latest_state = state
         self._maybe_resize_for_accounts(state)
@@ -312,7 +449,7 @@ class WidgetController:
         self._apply_size_and_corner(reanchor=True)
         if self.latest_state:
             self.latest_state["config"] = self.cfg
-            return self.latest_state
+            return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def toggle_pin(self):
@@ -327,7 +464,7 @@ class WidgetController:
         _apply_win11_polish(self.title, self.cfg["always_on_top"], self.cfg.get("theme", "dark"))
         if self.latest_state:
             self.latest_state["config"] = self.cfg
-            return self.latest_state
+            return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def toggle_theme(self):
@@ -339,8 +476,20 @@ class WidgetController:
         _apply_win11_polish(self.title, bool(self.cfg.get("always_on_top", True)), self.cfg["theme"])
         if self.latest_state:
             self.latest_state["config"] = self.cfg
-            return self.latest_state
+            return self._enrich_state(self.latest_state)
         return self.get_state(False)
+
+    def toggle_startup(self):
+        res = _toggle_startup()
+        if self.tray:
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+        state = self._enrich_state(self.latest_state) if self.latest_state else self.get_state(False)
+        if not res.get("ok"):
+            return {**state, "error": res.get("error") or "Falha ao atualizar inicialização"}
+        return state
 
     def set_alias(self, account_id: str, new_name: str):
         self.cfg = providers.load_config()
@@ -452,7 +601,8 @@ class WidgetController:
             return lambda icon, item: self.snap_corner(c)
 
         def on_startup(icon, item):
-            _toggle_startup()
+            state = self.toggle_startup()
+            self._push_to_ui(state)
 
         def on_quit(icon, item):
             self.stop_event.set()
@@ -491,6 +641,7 @@ class WidgetController:
         threading.Thread(target=self.tray.run, daemon=True).start()
 
     def run(self):
+        _set_app_user_model_id()
         w, h = self._dims()
         x, y = _corner_coords(self.cfg.get("corner", "bottom-right"), w, h)
         _log(f"run() creating window at ({x},{y}) size=({w},{h}) exe={sys.executable}")
@@ -532,7 +683,13 @@ class WidgetController:
                 _log("on_loaded() exception:\n" + traceback.format_exc())
 
         try:
-            webview.start(on_loaded, gui="edgechromium", debug=False)
+            ico = _icon_path(self.cfg.get("theme", "dark"))
+            webview.start(
+                on_loaded,
+                gui="edgechromium",
+                debug=False,
+                icon=str(ico) if ico.exists() else None,
+            )
             _log("webview.start() returned normally")
         except Exception:
             _log("webview.start() exception:\n" + traceback.format_exc())

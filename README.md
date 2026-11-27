@@ -13,7 +13,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Se você usa outra versão do Python, ajuste `-3.11` para a versão instalada. Depois de configurar as fontes, abra `iniciar-widget.vbs`. Para ver mensagens do terminal, use `iniciar-debug.bat`.
+Se você usa outra versão do Python, ajuste `-3.11` para a versão instalada. Depois de configurar as fontes, abra `iniciar-widget.vbs`. Para ver mensagens do terminal, use `iniciar-debug.bat`. Para iniciar automaticamente junto com o Windows, ative **Iniciar com o Windows** no menu de opções do widget ou no ícone da bandeja.
 
 ## Provedores integrados
 
