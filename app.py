@@ -58,6 +58,10 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent
 UI_HTML = BASE_DIR / "ui" / "index.html"
 VBS_LAUNCHER = BASE_DIR / "iniciar-widget.vbs"
 APP_USER_MODEL_ID = "MaxAlmada.AIQuotasWidget"
+SINGLE_INSTANCE_MUTEX = "Local\\AIQuotaWidget_Mutex"
+SHOW_EVENT_NAME = "Local\\AIQuotaWidget_ShowEvent"
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_NAME = "AIQuotasWidget"
 STARTUP_LINK = (
@@ -103,10 +107,27 @@ SM_CYSMICON = 50
 
 
 def _ensure_single_instance():
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AIQuotaWidget_Mutex")
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return None
     return mutex
+
+
+def _signal_existing_instance(title: str = "AI Quotas"):
+    try:
+        ev = _kernel32.OpenEventW(EVENT_MODIFY_STATE, False, SHOW_EVENT_NAME)
+        if ev:
+            _kernel32.SetEvent(ev)
+            _kernel32.CloseHandle(ev)
+    except Exception:
+        pass
+    try:
+        hwnd = _find_window_hwnd(title)
+        if hwnd:
+            _user32.ShowWindow(hwnd, SW_SHOW)
+            _user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
 
 
 def _get_work_area():
@@ -131,6 +152,19 @@ _user32 = ctypes.WinDLL("user32")
 _user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
 _user32.FindWindowW.restype = ctypes.wintypes.HWND
 _user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
+_user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
+_kernel32 = ctypes.WinDLL("kernel32")
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+_kernel32.CreateEventW.restype = ctypes.wintypes.HANDLE
+_kernel32.OpenEventW.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+_kernel32.OpenEventW.restype = ctypes.wintypes.HANDLE
+_kernel32.SetEvent.argtypes = [ctypes.wintypes.HANDLE]
+_kernel32.SetEvent.restype = ctypes.wintypes.BOOL
+_kernel32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+_kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+_kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 _user32.SetWindowPos.argtypes = [
     ctypes.wintypes.HWND,
     ctypes.wintypes.HWND,
@@ -601,6 +635,27 @@ class WidgetController:
             self.visible = True
             self.window.show()
             _apply_win11_polish(self.title, bool(self.cfg.get("always_on_top", True)), self.cfg.get("theme", "dark"))
+            hwnd = _find_window_hwnd(self.title)
+            if hwnd:
+                try:
+                    _user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+
+    def _watch_show_event(self):
+        ev = _kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
+        if not ev:
+            return
+        try:
+            while not self.stop_event.is_set():
+                res = _kernel32.WaitForSingleObject(ev, 1000)
+                if res == WAIT_OBJECT_0 and not self.stop_event.is_set():
+                    try:
+                        self.show_window()
+                    except Exception as exc:
+                        _log(f"_watch_show_event show_window failed: {exc}")
+        finally:
+            _kernel32.CloseHandle(ev)
 
     def toggle_visible(self):
         if self.visible:
@@ -788,6 +843,7 @@ class WidgetController:
                 _log(f"on_loaded() after polish hwnd={_find_window_hwnd(self.title)}")
                 self._start_tray()
                 _log("on_loaded() tray started")
+                threading.Thread(target=self._watch_show_event, daemon=True).start()
                 threading.Thread(target=self._poll_loop, daemon=True).start()
             except Exception:
                 _log("on_loaded() exception:\n" + traceback.format_exc())
@@ -809,7 +865,8 @@ if __name__ == "__main__":
     _log(f"__main__ start argv={sys.argv}")
     mutex = _ensure_single_instance()
     if mutex is None:
-        _log("single_instance mutex already held, exiting")
+        _log("single_instance mutex already held, signaling existing window")
+        _signal_existing_instance("AI Quotas")
         sys.exit(0)
     ctrl = WidgetController()
     ctrl.run()
