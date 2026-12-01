@@ -480,14 +480,14 @@ def _account_is_ready(acct: dict) -> bool:
     if acct.get("stale") or _account_is_blocked(acct):
         return False
     w5 = acct.get("window_5h")
-    if not isinstance(w5, dict) or not isinstance(w5.get("used_percent"), (int, float)):
-        return False
-    if acct.get("provider") == "antigravity":
-        return True
     ww = acct.get("window_weekly")
+    has_5h = isinstance(w5, dict) and isinstance(w5.get("used_percent"), (int, float))
+    has_wk = isinstance(ww, dict) and isinstance(ww.get("used_percent"), (int, float))
+    if acct.get("provider") == "antigravity":
+        return has_5h or has_wk
     if acct.get("provider") in providers.BUILTIN_PROVIDERS:
-        return isinstance(ww, dict) and isinstance(ww.get("used_percent"), (int, float))
-    return True
+        return has_5h and has_wk
+    return has_5h
 
 
 class WidgetController:

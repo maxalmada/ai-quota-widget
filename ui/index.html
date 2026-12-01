@@ -1127,10 +1127,10 @@
       return remH > 0 ? `${days}d ${remH}h` : `${days}d`;
     }
 
-    function renderMeter(win, inlineLabel, fallbackLabel) {
+    function renderMeter(win, inlineLabel, fallbackLabel, fallbackTooltip = '') {
       if (!win || win.used_percent === null || win.used_percent === undefined) {
         return `
-          <div class="meter">
+          <div class="meter"${fallbackTooltip ? ` title="${escapeHtml(fallbackTooltip)}"` : ''}>
             <div class="meter-top">
               <span class="pct-group">
                 <span class="meter-label-inline">${inlineLabel}</span>
@@ -1341,11 +1341,12 @@
         }
         return {kind:'blocked', limit, note:note + ' · ' + windowLabel};
       }
-      const requiredWindows = optionalSecondary ? [account.window_5h] : windows;
-      if (!requiredWindows.every(isNum)) {
+      const validWindows = windows.filter(isNum);
+      if (optionalSecondary) {
+        if (!validWindows.length) return {kind:'unknown', note:'Leitura incompleta'};
+      } else if (!windows.every(isNum)) {
         return {kind:'unknown', note:'Leitura incompleta'};
       }
-      const validWindows = windows.filter(isNum);
       return {kind:'ready', score:100 - Math.max(...validWindows.map(w => w.used_percent))};
     }
 
@@ -1554,8 +1555,8 @@
                   <span class="acct-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</span>
                 </div>
               </div>
-              ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--')}
-              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), g.key === 'antigravity' ? 'Sem semanal' : '--') : '<div aria-hidden="true"></div>'}
+              ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--', g.key === 'antigravity' ? 'Esta conta usa apenas janela semanal' : '')}
+              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), '--', g.key === 'antigravity' ? 'Esta conta usa apenas janela de 5h' : '') : '<div aria-hidden="true"></div>'}
               <button class="acct-options" aria-label="Opções de ${escapeHtml(acct.label)}" title="Opções da conta" popovertarget="account-menu"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-user"/></svg></button>
               ${notice || canSwitch ? `<div class="acct-controls">
                 ${notice ? `<span class="acct-notice${info.kind === 'blocked' ? ' renewal' : ''}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}

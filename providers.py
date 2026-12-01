@@ -102,6 +102,19 @@ def _is_window_expired(window: dict | None) -> bool:
         return False
 
 
+def _reset_is_weekly(reset_at: str | None) -> bool:
+    """Return True when a bucket's reset timestamp is more than 24h ahead (weekly, not 5h)."""
+    if not isinstance(reset_at, str) or not reset_at:
+        return False
+    try:
+        dt = datetime.fromisoformat(reset_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return False
+        return (dt - datetime.now(timezone.utc)).total_seconds() > 86400
+    except ValueError:
+        return False
+
+
 def default_config():
     return {
         "always_on_top": True,
@@ -1063,7 +1076,8 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
             except Exception:
                 pass
 
-            # Fallback to per-model 5h buckets if summary did not return gemini-5h
+            # Fallback to per-model buckets if summary did not return gemini-5h.
+            # Accounts on weekly-only tiers return 7-day resetTime here, so do not mislabel them as 5h.
             if win5 is None:
                 _, rq = _http_json(
                     f"{host}/v1internal:retrieveUserQuota",
@@ -1082,11 +1096,21 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
                 if gemini_buckets:
                     rem, worst = min(gemini_buckets, key=lambda item: item[0])
                     used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
-                    win5 = {
-                        "used_percent": used,
-                        "reset_at": worst.get("resetTime"),
-                        "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
-                    }
+                    reset_time = worst.get("resetTime")
+                    if _reset_is_weekly(reset_time):
+                        if winw is None:
+                            winw = {
+                                "used_percent": used,
+                                "reset_at": reset_time,
+                                "tooltip": f"Gemini semanal: {used:.0f}% usado ({worst.get('modelId')})",
+                                "source": "gemini-weekly",
+                            }
+                    else:
+                        win5 = {
+                            "used_percent": used,
+                            "reset_at": reset_time,
+                            "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
+                        }
 
             if win5 is not None or winw is not None:
                 err_note = None
