@@ -430,6 +430,12 @@ class JsApi:
     def toggle_startup(self):
         return self._ctrl.toggle_startup()
 
+    def toggle_only_free(self):
+        return self._ctrl.toggle_only_free()
+
+    def toggle_notify_on_reset(self):
+        return self._ctrl.toggle_notify_on_reset()
+
     def set_alias(self, account_id: str, new_name: str):
         return self._ctrl.set_alias(account_id, new_name)
 
@@ -458,6 +464,32 @@ class JsApi:
         return self._ctrl.hide_window()
 
 
+def _account_is_blocked(acct: dict) -> bool:
+    if acct.get("monthly_blocked"):
+        return True
+    for key in ("window_5h", "window_weekly"):
+        win = acct.get(key)
+        if isinstance(win, dict):
+            pct = win.get("used_percent")
+            if isinstance(pct, (int, float)) and round(pct) >= 100:
+                return True
+    return False
+
+
+def _account_is_ready(acct: dict) -> bool:
+    if acct.get("stale") or _account_is_blocked(acct):
+        return False
+    w5 = acct.get("window_5h")
+    if not isinstance(w5, dict) or not isinstance(w5.get("used_percent"), (int, float)):
+        return False
+    if acct.get("provider") == "antigravity":
+        return True
+    ww = acct.get("window_weekly")
+    if acct.get("provider") in providers.BUILTIN_PROVIDERS:
+        return isinstance(ww, dict) and isinstance(ww.get("used_percent"), (int, float))
+    return True
+
+
 class WidgetController:
     def __init__(self):
         self.cfg = providers.load_config()
@@ -467,7 +499,32 @@ class WidgetController:
         self.stop_event = threading.Event()
         self.latest_state = None
         self.last_account_count = 0
+        self._prev_blocked: set[str] | None = None
         self.title = "AI Quotas"
+
+    def _check_reset_notifications(self, state: dict):
+        accounts = (state or {}).get("accounts") or []
+        now_blocked = {a["id"] for a in accounts if a.get("id") and not a.get("stale") and _account_is_blocked(a)}
+        if self._prev_blocked is None:
+            self._prev_blocked = now_blocked
+            return
+        recovered = [
+            a.get("label") or a.get("id")
+            for a in accounts
+            if a.get("id") in self._prev_blocked and _account_is_ready(a)
+        ]
+        # Keep IDs that are currently stale in _prev_blocked so transient offline blips do not drop alerts
+        still_stale = {a["id"] for a in accounts if a.get("id") in self._prev_blocked and a.get("stale")}
+        self._prev_blocked = now_blocked | still_stale
+        if recovered and self.cfg.get("notify_on_reset", True) and self.tray:
+            if len(recovered) == 1:
+                msg = f"{recovered[0]} voltou a ficar livre."
+            else:
+                msg = ", ".join(recovered[:-1]) + f" e {recovered[-1]} voltaram a ficar livres."
+            try:
+                self.tray.notify(msg, "AI Quotas - Cota renovada")
+            except Exception as exc:
+                _log(f"tray.notify failed: {exc}")
 
     def _dims(self):
         if self.cfg.get("compact"):
@@ -499,6 +556,7 @@ class WidgetController:
         if isinstance(state.get("config"), dict):
             self.cfg = state["config"]
         self.latest_state = state
+        self._check_reset_notifications(state)
         self._maybe_resize_for_accounts(state)
         if self.window:
             try:
@@ -530,6 +588,7 @@ class WidgetController:
         state = self._enrich_state(providers.collect_all(force=bool(force)))
         self.cfg = state["config"]
         self.latest_state = state
+        self._check_reset_notifications(state)
         self._maybe_resize_for_accounts(state)
         return state
 
@@ -581,6 +640,29 @@ class WidgetController:
         if not res.get("ok"):
             return {**state, "error": res.get("error") or "Falha ao atualizar inicialização"}
         return state
+
+    def toggle_only_free(self):
+        self.cfg = providers.load_config()
+        self.cfg["only_free"] = not bool(self.cfg.get("only_free", False))
+        providers.save_config(self.cfg)
+        if self.latest_state:
+            self.latest_state["config"] = self.cfg
+            return self._enrich_state(self.latest_state)
+        return self.get_state(False)
+
+    def toggle_notify_on_reset(self):
+        self.cfg = providers.load_config()
+        self.cfg["notify_on_reset"] = not bool(self.cfg.get("notify_on_reset", True))
+        providers.save_config(self.cfg)
+        if self.tray:
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+        if self.latest_state:
+            self.latest_state["config"] = self.cfg
+            return self._enrich_state(self.latest_state)
+        return self.get_state(False)
 
     def set_alias(self, account_id: str, new_name: str):
         self.cfg = providers.load_config()
@@ -701,6 +783,17 @@ class WidgetController:
                 parts.append(("codex", st.st_mtime_ns, st.st_size))
             except Exception:
                 pass
+            try:
+                st = providers.T3_SETTINGS.stat()
+                parts.append(("t3settings", st.st_mtime_ns, st.st_size))
+            except Exception:
+                pass
+            for p in providers._codex_shadow_home_auth_files():
+                try:
+                    st = p.stat()
+                    parts.append(("codexshadow:" + p.parent.name, st.st_mtime_ns, st.st_size))
+                except Exception:
+                    pass
             if providers.T3_CODEX_ROOT.is_dir():
                 try:
                     for p in sorted(providers.T3_CODEX_ROOT.glob("*/shadow/auth.json")):
@@ -769,6 +862,10 @@ class WidgetController:
             state = self.toggle_startup()
             self._push_to_ui(state)
 
+        def on_notify(icon, item):
+            state = self.toggle_notify_on_reset()
+            self._push_to_ui(state)
+
         def on_quit(icon, item):
             self.stop_event.set()
             providers.cancel_codex_login()
@@ -796,6 +893,11 @@ class WidgetController:
                     pystray.MenuItem("Inferior esquerdo", make_corner_cb("bottom-left")),
                     pystray.MenuItem("Superior esquerdo", make_corner_cb("top-left")),
                 ),
+            ),
+            pystray.MenuItem(
+                "Avisar ao renovar cota",
+                on_notify,
+                checked=lambda item: bool(self.cfg.get("notify_on_reset", True)),
             ),
             pystray.MenuItem("Iniciar com o Windows", on_startup, checked=lambda item: _is_startup_enabled()),
             pystray.Menu.SEPARATOR,

@@ -1,5 +1,6 @@
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import pathlib
@@ -105,6 +106,8 @@ def default_config():
     return {
         "always_on_top": True,
         "compact": False,
+        "only_free": False,
+        "notify_on_reset": True,
         "theme": "dark",
         "corner": "bottom-right",
         "pos": None,
@@ -252,11 +255,104 @@ def sync_active_codex_profile() -> str | None:
         return None
 
 
+def _clean_t3_codex_label(display_name: str) -> str:
+    name = (display_name or "").strip()
+    for prefix in ("Codex - ", "ChatGPT - ", "Codex: ", "ChatGPT: "):
+        if name.lower().startswith(prefix.lower()):
+            name = name[len(prefix) :].strip()
+            break
+    return name
+
+
+def _t3_codex_instances() -> list[dict]:
+    """Read enabled Codex instances (including manual Shadow Homes) from T3 Code settings.json."""
+    settings = load_json(T3_SETTINGS, None)
+    if not isinstance(settings, dict):
+        return []
+    raw_instances = settings.get("providerInstances")
+    if isinstance(raw_instances, dict):
+        items = list(raw_instances.values())
+    elif isinstance(raw_instances, list):
+        items = raw_instances
+    else:
+        return []
+
+    out: list[dict] = []
+    for inst in items:
+        if not isinstance(inst, dict) or not inst.get("enabled"):
+            continue
+        driver = str(inst.get("driver") or inst.get("driverKind") or "").lower()
+        if driver != "codex":
+            continue
+        cfg_inst = inst.get("config") or {}
+        if not isinstance(cfg_inst, dict):
+            cfg_inst = {}
+        shadow_raw = str(cfg_inst.get("shadowHomePath") or "").strip()
+        home_raw = str(cfg_inst.get("homePath") or "").strip()
+        base_raw = shadow_raw or home_raw
+        if not base_raw:
+            continue
+        auth_path = pathlib.Path(base_raw).expanduser() / "auth.json"
+        out.append(
+            {
+                "auth_path": auth_path,
+                "display_name": _clean_t3_codex_label(str(inst.get("displayName") or "")),
+                "has_own_instance": bool(shadow_raw),
+            }
+        )
+    return out
+
+
+def _codex_shadow_home_auth_files() -> list[pathlib.Path]:
+    """All local ~/.codex* shadow homes plus any enabled Codex instance paths in T3 Code."""
+    seen: set[str] = set()
+    paths: list[pathlib.Path] = []
+
+    def _add(p: pathlib.Path):
+        try:
+            key = str(p.resolve()).lower()
+        except Exception:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            paths.append(p)
+
+    for inst in _t3_codex_instances():
+        _add(inst["auth_path"])
+
+    try:
+        for d in sorted(HOME.glob(".codex*")):
+            if d.is_dir():
+                cand = d / "auth.json"
+                if cand.exists():
+                    _add(cand)
+    except Exception:
+        pass
+
+    return paths
+
+
 def _codex_auth_files() -> list[pathlib.Path]:
-    files = [CODEX_ACTIVE_AUTH]
-    files.extend(CODEX_PROFILES_DIR.glob("*.json"))
+    seen: set[str] = set()
+    files: list[pathlib.Path] = []
+
+    def _add(p: pathlib.Path):
+        try:
+            key = str(p.resolve()).lower()
+        except Exception:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            files.append(p)
+
+    _add(CODEX_ACTIVE_AUTH)
+    for p in _codex_shadow_home_auth_files():
+        _add(p)
+    for p in CODEX_PROFILES_DIR.glob("*.json"):
+        _add(p)
     if T3_CODEX_ROOT.exists():
-        files.extend(T3_CODEX_ROOT.glob("*/shadow/auth.json"))
+        for p in T3_CODEX_ROOT.glob("*/shadow/auth.json"):
+            _add(p)
     return files
 
 
@@ -332,11 +428,61 @@ def _refresh_codex_token(profile_path: pathlib.Path, auth_data: dict) -> dict | 
         return None
 
 
-def _discover_codex_profiles() -> tuple[dict[str, tuple[pathlib.Path, dict]], str | None]:
+def _discover_codex_profiles_detailed() -> tuple[dict[str, tuple[pathlib.Path, dict]], str | None, dict[str, dict]]:
     active_key = sync_active_codex_profile()
     profiles: dict[str, tuple[pathlib.Path, dict]] = {}
+    instance_meta: dict[str, dict] = {}
 
-    # First read our managed profiles (and migrate any legacy account_id-only filenames)
+    def _register(p: pathlib.Path, d: dict, prefer_live: bool = False):
+        meta = _extract_codex_meta(d)
+        pkey = meta["profile_key"]
+        if not pkey:
+            return None
+        new_exp = meta.get("exp") or 0
+        if pkey not in profiles:
+            profiles[pkey] = (p, d)
+        else:
+            old_p, old_d = profiles[pkey]
+            old_exp = _extract_codex_meta(old_d).get("exp") or 0
+            old_is_managed_copy = old_p.parent.resolve() == CODEX_PROFILES_DIR.resolve()
+            if new_exp > old_exp or (new_exp == old_exp and prefer_live and old_is_managed_copy):
+                profiles[pkey] = (p, d)
+        return pkey
+
+    # 1. Read enabled T3 Code Codex instances (including manual Shadow Homes) first
+    for inst in _t3_codex_instances():
+        p = inst["auth_path"]
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            pkey = _register(p, d, prefer_live=True)
+            if pkey:
+                prev = instance_meta.get(pkey) or {}
+                instance_meta[pkey] = {
+                    "display_name": inst["display_name"] or prev.get("display_name", ""),
+                    "has_own_instance": bool(inst["has_own_instance"] or prev.get("has_own_instance")),
+                }
+        except Exception:
+            continue
+
+    # 2. Discover any local ~/.codex*/auth.json shadow homes (even outside T3 settings)
+    for p in _codex_shadow_home_auth_files():
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            pkey = _register(p, d, prefer_live=True)
+            if pkey and p.resolve() != CODEX_ACTIVE_AUTH.resolve():
+                prev = instance_meta.get(pkey) or {}
+                instance_meta[pkey] = {
+                    "display_name": prev.get("display_name", ""),
+                    "has_own_instance": True,
+                }
+        except Exception:
+            continue
+
+    # 3. Read managed profiles (and migrate any legacy account_id-only filenames)
     for p in list(CODEX_PROFILES_DIR.glob("*.json")):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -357,37 +503,37 @@ def _discover_codex_profiles() -> tuple[dict[str, tuple[pathlib.Path, dict]], st
                 except Exception:
                     pass
                 p = expected
-            if pkey not in profiles:
-                profiles[pkey] = (p, d)
-            else:
-                old_exp = _extract_codex_meta(profiles[pkey][1]).get("exp") or 0
-                if (meta.get("exp") or 0) > old_exp:
-                    profiles[pkey] = (p, d)
+            _register(p, d, prefer_live=False)
         except Exception:
             continue
 
-    # Also capture any extra T3 Code shadow auth files
+    # 4. Also capture any legacy T3 Code managed shadow auth files
     if T3_CODEX_ROOT.exists():
         for p in T3_CODEX_ROOT.glob("*/shadow/auth.json"):
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                meta = _extract_codex_meta(d)
-                pkey = meta["profile_key"]
-                if not pkey:
-                    continue
-                if pkey not in profiles:
-                    profiles[pkey] = (p, d)
-                else:
-                    old_exp = _extract_codex_meta(profiles[pkey][1]).get("exp") or 0
-                    if (meta.get("exp") or 0) > old_exp:
-                        profiles[pkey] = (p, d)
+                _register(p, d, prefer_live=False)
             except Exception:
                 continue
 
+    return profiles, active_key, instance_meta
+
+
+def _discover_codex_profiles() -> tuple[dict[str, tuple[pathlib.Path, dict]], str | None]:
+    profiles, active_key, _ = _discover_codex_profiles_detailed()
     return profiles, active_key
 
 
-def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_active: bool, cfg: dict, cache: dict) -> dict:
+def _fetch_one_codex(
+    profile_key: str,
+    path: pathlib.Path,
+    auth_data: dict,
+    is_active: bool,
+    cfg: dict,
+    cache: dict,
+    t3_label: str = "",
+    has_own_instance: bool = False,
+) -> dict:
     uid = f"codex:{profile_key}"
     meta = _extract_codex_meta(auth_data)
     now = time.time()
@@ -427,7 +573,7 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
 
     email = (data or {}).get("email") or meta.get("email") or ""
     plan = ((data or {}).get("plan_type") or meta.get("plan") or "").capitalize()
-    default_label = _short_email(email) or profile_key[:10]
+    default_label = t3_label or _short_email(email) or profile_key[:10]
     label = cfg.get("aliases", {}).get(uid) or default_label
     subtitle = f"{plan} · {_short_email(email)}" if plan and email else (plan or email)
 
@@ -457,6 +603,7 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
             "email": email,
             "subtitle": subtitle,
             "is_active": is_active,
+            "has_own_instance": bool(has_own_instance),
             "stale": False,
             "status_note": "",
             "window_5h": win5,
@@ -470,6 +617,7 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
         out = dict(cached)
         out["label"] = label
         out["is_active"] = is_active
+        out["has_own_instance"] = bool(has_own_instance)
         out["stale"] = True
         out["status_note"] = err_note or "Offline"
         return out
@@ -482,6 +630,7 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
         "email": email,
         "subtitle": subtitle,
         "is_active": is_active,
+        "has_own_instance": bool(has_own_instance),
         "stale": True,
         "status_note": err_note or "Sem dados",
         "window_5h": None,
@@ -490,9 +639,10 @@ def _fetch_one_codex(profile_key: str, path: pathlib.Path, auth_data: dict, is_a
 
 
 def find_codex_exe() -> str | None:
-    in_path = shutil.which("codex")
-    if in_path:
-        return in_path
+    for name in ("codex", "codex.cmd", "codex.exe"):
+        in_path = shutil.which(name)
+        if in_path:
+            return in_path
     base = HOME / "AppData" / "Roaming" / "OpenBot" / "provider-runtimes" / "codex"
     if base.exists():
         matches = sorted(base.rglob("codex.exe"), reverse=True)
@@ -800,7 +950,30 @@ def _gemini_weekly_quota(summary: dict) -> dict | None:
     return winw
 
 
-def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dict | None:
+def _t3_antigravity_labels() -> dict[str, str]:
+    """Map T3 Code Antigravity directory hashes (sha256 of instance id) to their displayName."""
+    settings = load_json(T3_SETTINGS, None)
+    if not isinstance(settings, dict):
+        return {}
+    raw_instances = settings.get("providerInstances")
+    if not isinstance(raw_instances, dict):
+        return {}
+    labels: dict[str, str] = {}
+    for inst_id, inst in raw_instances.items():
+        if not isinstance(inst, dict):
+            continue
+        driver = str(inst.get("driver") or inst.get("driverKind") or "").lower()
+        if driver != "antigravity" and not str(inst_id).lower().startswith("antigravity"):
+            continue
+        display_name = str(inst.get("displayName") or "").strip()
+        if not display_name:
+            continue
+        digest = hashlib.sha256(str(inst_id).encode("utf-8")).hexdigest()
+        labels[digest] = display_name
+    return labels
+
+
+def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_label: str = "") -> dict | None:
     tok_file = sub_dir / "antigravity-acp" / "antigravity-oauth-token"
     if not tok_file.exists():
         return None
@@ -811,7 +984,7 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict) -> dic
 
     email = d.get("id_token_email") or sub_dir.name[:10]
     uid = f"ag:{email}"
-    label = cfg.get("aliases", {}).get(uid) or _short_email(email)
+    label = cfg.get("aliases", {}).get(uid) or t3_label or _short_email(email)
     tok = d.get("token") or {}
     access = tok.get("access_token") if isinstance(tok, dict) else None
 
@@ -1348,8 +1521,12 @@ def _collect_all(force: bool = False) -> dict:
     cache = load_cache()
     enabled = cfg["enabled_providers"]
 
-    codex_profiles, active_codex_id = _discover_codex_profiles() if "codex" in enabled else ({}, None)
+    if "codex" in enabled:
+        codex_profiles, active_codex_id, codex_meta = _discover_codex_profiles_detailed()
+    else:
+        codex_profiles, active_codex_id, codex_meta = {}, None, {}
     ag_dirs = _discover_antigravity_dirs() if "antigravity" in enabled else []
+    ag_labels = _t3_antigravity_labels() if ag_dirs else {}
 
     results_codex = []
     results_ag = []
@@ -1358,10 +1535,20 @@ def _collect_all(force: bool = False) -> dict:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         f_codex = [
-            pool.submit(_fetch_one_codex, acc_id, path, auth_data, acc_id == active_codex_id, cfg, cache)
+            pool.submit(
+                _fetch_one_codex,
+                acc_id,
+                path,
+                auth_data,
+                acc_id == active_codex_id,
+                cfg,
+                cache,
+                (codex_meta.get(acc_id) or {}).get("display_name", ""),
+                bool((codex_meta.get(acc_id) or {}).get("has_own_instance", False)),
+            )
             for acc_id, (path, auth_data) in codex_profiles.items()
         ]
-        f_ag = [pool.submit(_fetch_one_antigravity, d, cfg, cache) for d in ag_dirs]
+        f_ag = [pool.submit(_fetch_one_antigravity, d, cfg, cache, ag_labels.get(d.name, "")) for d in ag_dirs]
         f_claude = pool.submit(_fetch_claude, cfg, cache, force) if "claude" in enabled else None
         f_oc = pool.submit(_fetch_opencode, cfg, cache) if "opencode" in enabled else None
 
@@ -1376,14 +1563,27 @@ def _collect_all(force: bool = False) -> dict:
         results_claude = (f_claude.result() or []) if f_claude else []
         results_opencode = (f_oc.result() or []) if f_oc else []
 
-    # Sort ChatGPT accounts: active first, then lowest 5h usage
-    results_codex.sort(
-        key=lambda a: (
-            0 if a.get("is_active") else 1,
-            a["window_5h"]["used_percent"] if (a.get("window_5h") and a["window_5h"].get("used_percent") is not None) else 999,
-            a.get("label", "").lower(),
-        )
-    )
+    # Prune stale/legacy cache entries for enabled providers (e.g. pre-__user- duplicate keys)
+    cached_accounts = cache.setdefault("accounts", {})
+    if "codex" in enabled:
+        live_codex_ids = {r["id"] for r in results_codex}
+        for k in list(cached_accounts.keys()):
+            if k.startswith("codex:") and k not in live_codex_ids:
+                del cached_accounts[k]
+    if "antigravity" in enabled:
+        live_ag_ids = {r["id"] for r in results_ag}
+        for k in list(cached_accounts.keys()):
+            if k.startswith("ag:") and k not in live_ag_ids:
+                del cached_accounts[k]
+
+    # Sort ChatGPT accounts by lowest bottleneck usage (max of 5h and weekly), active first on ties
+    def _codex_sort_key(a: dict):
+        w5 = a["window_5h"]["used_percent"] if (a.get("window_5h") and a["window_5h"].get("used_percent") is not None) else 999
+        ww = a["window_weekly"]["used_percent"] if (a.get("window_weekly") and a["window_weekly"].get("used_percent") is not None) else 999
+        bottleneck = max(w5, ww)
+        return (1 if a.get("stale") else 0, bottleneck, 0 if a.get("is_active") else 1, a.get("label", "").lower())
+
+    results_codex.sort(key=_codex_sort_key)
     results_ag.sort(key=lambda a: a.get("label", "").lower())
 
     save_cache(cache)

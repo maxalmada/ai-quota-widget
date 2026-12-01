@@ -201,15 +201,30 @@
     }
 
     .summary-chip {
+      font-family: inherit;
       font-size: 11px;
       font-weight: 550;
       color: var(--text-secondary);
       background: var(--seg-bg);
+      border: 1px solid transparent;
       padding: 2px 7px;
       border-radius: 999px;
       white-space: nowrap;
       font-variant-numeric: tabular-nums;
       letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .summary-chip:hover {
+      color: var(--text);
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+    .summary-chip:active { transform: scale(0.96); }
+    .summary-chip.active {
+      color: var(--ok-text);
+      background: var(--ok-soft);
+      border-color: var(--ok);
     }
 
     .actions {
@@ -371,6 +386,9 @@
       font-weight: 650;
       letter-spacing: -0.02em;
     }
+    .c-val.ok { color: var(--ok-text); }
+    .c-val.warn { color: var(--warn-text); }
+    .c-val.crit { color: var(--crit-text); }
 
     /* ================= MAIN SCROLLABLE PANEL (Container Responsive) ================= */
     .content {
@@ -1007,7 +1025,7 @@
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-chart"/></svg>
         </span>
         <span class="title">AI Quotas</span>
-        <span class="summary-chip" id="summary-chip">...</span>
+        <button type="button" class="summary-chip" id="summary-chip" aria-pressed="false" title="Clique para filtrar apenas contas livres">...</button>
       </div>
       <div class="actions">
         <button class="icon-btn" id="btn-refresh" title="Atualizar agora" aria-label="Atualizar agora">
@@ -1042,6 +1060,10 @@
   <div popover id="settings" class="menu-panel">
     <button id="btn-theme">Alternar tema</button>
     <button id="btn-pin">Fixar no topo</button>
+    <button id="btn-notify" class="menu-toggle" role="menuitemcheckbox" aria-checked="true">
+      <span>Avisar ao renovar</span>
+      <span class="menu-pill" id="notify-state">Ativo</span>
+    </button>
     <button id="btn-startup" class="menu-toggle" role="menuitemcheckbox" aria-checked="false">
       <span>Iniciar com o Windows</span>
       <span class="menu-pill" id="startup-state">Inativo</span>
@@ -1085,12 +1107,16 @@
       return 'ok';
     }
 
-    function fmtReset(isoStr) {
+    function fmtReset(isoStr, pct) {
       if (!isoStr) return '';
       const target = new Date(isoStr).getTime();
       if (!Number.isFinite(target)) return '';
-      const diffSec = Math.max(0, Math.floor((target - Date.now()) / 1000));
-      if (diffSec < 60) return 'agora';
+      const rawDiff = target - Date.now();
+      if (rawDiff <= 0) {
+        return pct === 0 ? '' : 'renovando';
+      }
+      const diffSec = Math.floor(rawDiff / 1000);
+      if (diffSec < 60) return '<1m';
       const mins = Math.floor(diffSec / 60);
       if (mins < 60) return `${mins}m`;
       const hrs = Math.floor(mins / 60);
@@ -1117,7 +1143,7 @@
       }
       const pct = Math.max(0, Math.min(100, Math.round(win.used_percent)));
       const cls = levelClass(pct);
-      const rst = fmtReset(win.reset_at);
+      const rst = fmtReset(win.reset_at, pct);
       const barStyle = pct > 0 ? `width:${pct}%;min-width:6px` : `width:0%`;
       return `
         <div class="meter" title="${escapeHtml(win.tooltip)}">
@@ -1279,8 +1305,11 @@
     }
 
     function availability(account, group) {
-      const windows = group?.secondary_label ? [account.window_5h, account.window_weekly] : [account.window_5h];
+      const hasSecondary = Boolean(group?.secondary_label);
+      const optionalSecondary = Boolean(group?.optional_secondary);
+      const windows = hasSecondary ? [account.window_5h, account.window_weekly] : [account.window_5h];
       const labels = [group?.primary_label || '5h', group?.secondary_label || 'semanal'];
+      const isNum = w => Number.isFinite(w?.used_percent) && w.used_percent >= 0;
       if (account.stale) return {kind: 'unknown', note: 'Leitura desatualizada'};
       if (account.monthly_blocked) {
         const dt = Date.parse(account.monthly_reset_at);
@@ -1295,7 +1324,7 @@
         }
         return {kind: 'blocked', limit: 'Limite atingido · Mensal', note: note + ' · Mensal'};
       }
-      const blocked = windows.filter(w => Number.isFinite(w?.used_percent) && Math.round(w.used_percent) >= 100);
+      const blocked = windows.filter(w => isNum(w) && Math.round(w.used_percent) >= 100);
       if (blocked.length) {
         const windowLabel = blocked.length === 2 ? labels.join(' e ') : labels[blocked[0] === windows[0] ? 0 : 1];
         const limit = 'Limite atingido · ' + windowLabel;
@@ -1308,14 +1337,16 @@
             latest.toLocaleDateString('pt-BR', {day:'2-digit', month:'2-digit'}) + ' ';
           note = latest <= today ? 'Aguardando nova leitura' :
             'Volta ' + day + 'às ' + latest.toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'});
-          if (windows.some(w => !Number.isFinite(w?.used_percent))) note = note.replace('Volta ', 'Janela renova ');
+          if (!optionalSecondary && windows.some(w => !isNum(w))) note = note.replace('Volta ', 'Janela renova ');
         }
         return {kind:'blocked', limit, note:note + ' · ' + windowLabel};
       }
-      if (!windows.every(w => Number.isFinite(w?.used_percent) && w.used_percent >= 0)) {
+      const requiredWindows = optionalSecondary ? [account.window_5h] : windows;
+      if (!requiredWindows.every(isNum)) {
         return {kind:'unknown', note:'Leitura incompleta'};
       }
-      return {kind:'ready', score:100 - Math.max(...windows.map(w => w.used_percent))};
+      const validWindows = windows.filter(isNum);
+      return {kind:'ready', score:100 - Math.max(...validWindows.map(w => w.used_percent))};
     }
 
     function positionMenu(menu, anchor) {
@@ -1343,10 +1374,19 @@
       startupBtn.title = startupStale ? 'A entrada de inicialização aponta para outra pasta. Clique para corrigir.' : '';
       document.getElementById('startup-state').textContent = startupEnabled ? 'Ativo' : (startupStale ? 'Corrigir' : 'Inativo');
 
+      const notifyEnabled = state.config?.notify_on_reset !== false;
+      const notifyBtn = document.getElementById('btn-notify');
+      if (notifyBtn) {
+        notifyBtn.setAttribute('aria-checked', String(notifyEnabled));
+        document.getElementById('notify-state').textContent = notifyEnabled ? 'Ativo' : 'Inativo';
+      }
+
+      const onlyFree = Boolean(state.config?.only_free);
+
       const accounts = state.accounts || [];
       const nativeGroups = [
         {key:'codex', title:'ChatGPT / Codex', tab:'ChatGPT', short_label:'GPT'},
-        {key:'antigravity', title:'Gemini AI Pro', tab:'Gemini', short_label:'GEM'},
+        {key:'antigravity', title:'Gemini AI Pro', tab:'Gemini', short_label:'GEM', optional_secondary:true},
         {key:'claude', title:'Claude', tab:'Claude', short_label:'CL'},
         {key:'opencode', title:'OpenCode Go', tab:'Go', short_label:'GO'},
       ];
@@ -1359,10 +1399,17 @@
       const byKey = new Map(allGroups.map(g => [g.key, g]));
       const status = new Map(accounts.map(a => [a.id, availability(a, byKey.get(a.provider))]));
       const ready = a => status.get(a.id).kind === 'ready';
-      const ranked = accounts.filter(a => a.provider === 'codex' && ready(a))
+      const rankedCodex = accounts.filter(a => a.provider === 'codex' && ready(a))
         .sort((a,b) => status.get(b.id).score - status.get(a.id).score);
-      const alternative = ranked.find(a => !a.is_active);
-      document.getElementById('summary-chip').textContent = accounts.filter(ready).length + '/' + accounts.length + ' livres';
+      const rankedAg = accounts.filter(a => a.provider === 'antigravity' && ready(a))
+        .sort((a,b) => status.get(b.id).score - status.get(a.id).score);
+      const bestCodex = rankedCodex[0] || null;
+      const freeCount = accounts.filter(ready).length;
+      const summaryChip = document.getElementById('summary-chip');
+      summaryChip.textContent = onlyFree ? ('Só livres · ' + freeCount + '/' + accounts.length) : (freeCount + '/' + accounts.length + ' livres');
+      summaryChip.classList.toggle('active', onlyFree);
+      summaryChip.setAttribute('aria-pressed', String(onlyFree));
+      summaryChip.title = onlyFree ? 'Mostrando apenas contas livres (clique para ver todas)' : 'Clique para mostrar apenas contas livres';
 
       const compactEl = document.getElementById('compact-pills');
       const compactGroups = allGroups.slice(0, allGroups.length > 4 ? 3 : 4);
@@ -1376,10 +1423,11 @@
           details.set(detail, (details.get(detail) || 0) + 1);
         }
         const label = escapeHtml(g.short_label);
+        const valCls = list.length === 0 ? '' : (count === 0 ? ' crit' : (count < list.length ? ' warn' : ' ok'));
         const title = g.title + ' · ' + (Array.from(details, ([k,v]) => k + ': ' + v).join(', ') || 'nenhuma conta detectada');
         return `<button class="c-pill" data-provider="${g.key}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
           <span class="provider-glyph" aria-hidden="true">${PROVIDER_ICONS[g.key] || GENERIC_PROVIDER_ICON}</span>${label}
-          <span class="c-val">${count}/${list.length}</span></button>`;
+          <span class="c-val${valCls}">${count}/${list.length}</span></button>`;
       }).join('');
       if (allGroups.length > 4) {
         compactEl.insertAdjacentHTML('beforeend', `<button class="c-pill" data-provider="all" title="Ver todos os provedores">+${allGroups.length - 3}</button>`);
@@ -1401,17 +1449,35 @@
       }
 
       visibleGroups.forEach(g => {
-        const list = accounts.filter(a => a.provider === g.key);
+        const allForGroup = accounts.filter(a => a.provider === g.key);
+        const list = onlyFree ? allForGroup.filter(ready) : [...allForGroup];
         if (g.key === 'codex') {
-          const priority = a => a.is_active ? 0 : (a === alternative ? 1 : 2);
-          list.sort((a,b) => priority(a) - priority(b));
+          list.sort((a, b) => {
+            const sa = status.get(a.id);
+            const sb = status.get(b.id);
+            const ra = sa.kind === 'ready' ? 0 : (sa.kind === 'blocked' ? 1 : 2);
+            const rb = sb.kind === 'ready' ? 0 : (sb.kind === 'blocked' ? 1 : 2);
+            if (ra !== rb) return ra - rb;
+            if (ra === 0 && sb.score !== sa.score) return sb.score - sa.score;
+            return a.label.localeCompare(b.label);
+          });
+        } else if (g.key === 'antigravity') {
+          list.sort((a, b) => {
+            const sa = status.get(a.id);
+            const sb = status.get(b.id);
+            const ra = sa.kind === 'ready' ? 0 : (sa.kind === 'blocked' ? 1 : 2);
+            const rb = sb.kind === 'ready' ? 0 : (sb.kind === 'blocked' ? 1 : 2);
+            if (ra !== rb) return ra - rb;
+            if (ra === 0 && sb.score !== sa.score) return sb.score - sa.score;
+            return a.label.localeCompare(b.label);
+          });
         }
         const sec = document.createElement('section');
         sec.className = 'section';
 
         const head = document.createElement('div');
         head.className = 'section-head';
-        const countLabel = String(list.length);
+        const countLabel = onlyFree ? `${list.length}/${allForGroup.length}` : String(list.length);
         head.innerHTML = `
           <div class="section-title-wrap">
             <span class="provider-glyph" aria-hidden="true">${PROVIDER_ICONS[g.key] || GENERIC_PROVIDER_ICON}</span>
@@ -1457,22 +1523,26 @@
         if (list.length === 0) {
           const empty = document.createElement('div');
           empty.className = 'card-add-row';
-          empty.textContent = g.read_error ? 'Arquivo de cotas ausente ou inválido' : 'Nenhuma conta detectada';
+          empty.textContent = g.read_error
+            ? 'Arquivo de cotas ausente ou inválido'
+            : (onlyFree && allForGroup.length > 0 ? 'Nenhuma conta livre no momento' : 'Nenhuma conta detectada');
           card.appendChild(empty);
         } else {
           list.forEach(acct => {
             const row = document.createElement('div');
             row.className = `row ${acct.stale ? 'stale' : ''}`;
 
-            const dotCls = acct.stale ? 'stale' : (acct.is_active ? 'active' : '');
+            const dotCls = acct.stale ? 'stale' : ((acct.is_active || acct.has_own_instance) ? 'active' : '');
             const info = status.get(acct.id);
-            const suggested = acct === alternative;
+            const suggested = (g.key === 'codex' && acct === bestCodex) || (g.key === 'antigravity' && acct === rankedAg[0] && rankedAg.length > 1);
             row.classList.toggle('suggested', suggested);
-            const tagHtml = acct.is_active && g.key === 'codex' ? '<span class="tag active">Ativa</span>' : '';
-            const savedCodex = g.key === 'codex' && !acct.is_active;
+            const tagHtml = acct.is_active && g.key === 'codex'
+              ? '<span class="tag active">CLI</span>'
+              : (acct.has_own_instance && g.key === 'codex' ? '<span class="tag active">T3</span>' : '');
+            const savedCodex = g.key === 'codex' && !acct.is_active && !acct.has_own_instance;
             const canSwitch = savedCodex && info.kind === 'ready';
             const subText = acct.status_note || acct.subtitle || '';
-            const notice = info.note || (suggested ? 'Alternativa sugerida' : '');
+            const notice = info.note || (suggested ? 'Maior saldo livre' : '');
             row.innerHTML = `
               <div class="acct-info">
                 <div class="acct-top">
@@ -1485,7 +1555,7 @@
                 </div>
               </div>
               ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--')}
-              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), g.key === 'antigravity' ? 'Indisponível' : '--') : '<div aria-hidden="true"></div>'}
+              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), g.key === 'antigravity' ? 'Sem semanal' : '--') : '<div aria-hidden="true"></div>'}
               <button class="acct-options" aria-label="Opções de ${escapeHtml(acct.label)}" title="Opções da conta" popovertarget="account-menu"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-user"/></svg></button>
               ${notice || canSwitch ? `<div class="acct-controls">
                 ${notice ? `<span class="acct-notice${info.kind === 'blocked' ? ' renewal' : ''}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}
@@ -1553,12 +1623,20 @@
       const cancelBtn = document.getElementById('btn-cancel-login');
       if (cancelBtn) cancelBtn.onclick = cancelCodexLogin;
 
-      const best = ranked[0];
       const bestText = document.getElementById('best-hint-text');
       if (bestText) {
-        bestText.textContent = best
-          ? 'Maior saldo Codex: ' + best.label + ' (' + Math.floor(status.get(best.id).score) + '% livres)'
-          : (enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta');
+        if (activeFilter === 'antigravity') {
+          const bestG = rankedAg[0];
+          bestText.textContent = bestG
+            ? 'Maior saldo Gemini: ' + bestG.label + ' (' + Math.floor(status.get(bestG.id).score) + '% livres)'
+            : 'Sem saldo confirmado no Gemini';
+        } else if (bestCodex) {
+          bestText.textContent = 'Maior saldo Codex: ' + bestCodex.label + ' (' + Math.floor(status.get(bestCodex.id).score) + '% livres)';
+        } else if (rankedAg[0]) {
+          bestText.textContent = 'Maior saldo Gemini: ' + rankedAg[0].label + ' (' + Math.floor(status.get(rankedAg[0].id).score) + '% livres)';
+        } else {
+          bestText.textContent = enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta';
+        }
       }
 
       if (state.updated_at) {
@@ -1611,6 +1689,12 @@
     });
     settings.addEventListener('click', () => settings.hidePopover());
     document.getElementById('btn-refresh').onclick = () => refresh(true);
+    document.getElementById('summary-chip').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_only_free();
+      render(state);
+      showToast(state?.config?.only_free ? 'Mostrando apenas contas livres' : 'Mostrando todas as contas');
+    };
     document.getElementById('btn-compact').onclick = toggleCompact;
     document.getElementById('btn-expand').onclick = toggleCompact;
     document.getElementById('btn-pin').onclick = async () => {
@@ -1623,6 +1707,12 @@
       if (!window.pywebview?.api) return;
       const state = await window.pywebview.api.toggle_theme();
       render(state);
+    };
+    document.getElementById('btn-notify').onclick = async () => {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_notify_on_reset();
+      render(state);
+      showToast(state?.config?.notify_on_reset !== false ? 'Alerta de renovação ativado' : 'Alerta de renovação desativado');
     };
     document.getElementById('btn-startup').onclick = async () => {
       if (!window.pywebview?.api) return;
