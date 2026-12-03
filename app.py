@@ -74,13 +74,15 @@ STARTUP_LINK = (
     / "AI-Quota-Widget.vbs"
 )
 
-EXPANDED_W = 412
+EXPANDED_W = 416
 EXPANDED_H = 610
+EXPANDED_MIN_H = 340
 COMPACT_W = 340
 COMPACT_H = 44
 MARGIN = 14
 POLL_INTERVAL_SEC = 60
 WATCH_INTERVAL_SEC = 2
+EXPIRED_RESET_RETRY_SEC = 15
 
 # Win32 constants for Windows 11 rounded corners, native shadow/border, and work area
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -130,10 +132,28 @@ def _signal_existing_instance(title: str = "AI Quotas"):
         pass
 
 
+def _get_dpi_scale() -> float:
+    try:
+        fn = getattr(_user32, "GetDpiForSystem", None)
+        if fn is not None:
+            dpi = int(fn())
+            if dpi > 0:
+                return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
 def _get_work_area():
     rect = ctypes.wintypes.RECT()
-    ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
-    return rect.left, rect.top, rect.right, rect.bottom
+    _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+    scale = _get_dpi_scale()
+    return (
+        int(round(rect.left / scale)),
+        int(round(rect.top / scale)),
+        int(round(rect.right / scale)),
+        int(round(rect.bottom / scale)),
+    )
 
 
 def _corner_coords(corner: str, w: int, h: int) -> tuple[int, int]:
@@ -194,6 +214,16 @@ _user32.DestroyIcon.argtypes = [ctypes.wintypes.HICON]
 _user32.DestroyIcon.restype = ctypes.wintypes.BOOL
 _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 _user32.GetSystemMetrics.restype = ctypes.c_int
+_user32.SystemParametersInfoW.argtypes = [
+    ctypes.c_uint,
+    ctypes.c_uint,
+    ctypes.c_void_p,
+    ctypes.c_uint,
+]
+_user32.SystemParametersInfoW.restype = ctypes.wintypes.BOOL
+if hasattr(_user32, "GetDpiForSystem"):
+    _user32.GetDpiForSystem.argtypes = []
+    _user32.GetDpiForSystem.restype = ctypes.wintypes.UINT
 _shell32 = ctypes.WinDLL("shell32")
 _shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.wintypes.LPCWSTR]
 _shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
@@ -463,6 +493,9 @@ class JsApi:
     def hide_window(self):
         return self._ctrl.hide_window()
 
+    def fit_height(self, height: int):
+        return self._ctrl.fit_height(height)
+
 
 def _account_is_blocked(acct: dict) -> bool:
     if acct.get("monthly_blocked"):
@@ -490,6 +523,21 @@ def _account_is_ready(acct: dict) -> bool:
     return has_5h
 
 
+def _has_expired_blocked_window(state: dict | None) -> bool:
+    for acct in (state or {}).get("accounts") or []:
+        if acct.get("stale") or not _account_is_blocked(acct):
+            continue
+        if acct.get("monthly_blocked") and providers._is_window_expired({"reset_at": acct.get("monthly_reset_at")}):
+            return True
+        for key in ("window_5h", "window_weekly"):
+            win = acct.get(key)
+            if isinstance(win, dict):
+                pct = win.get("used_percent")
+                if isinstance(pct, (int, float)) and round(pct) >= 100 and providers._is_window_expired(win):
+                    return True
+    return False
+
+
 class WidgetController:
     def __init__(self):
         self.cfg = providers.load_config()
@@ -499,8 +547,20 @@ class WidgetController:
         self.stop_event = threading.Event()
         self.latest_state = None
         self.last_account_count = 0
+        self._last_expanded_h = 0
+        self._fitted_height: int | None = None
+        self._self_saved_cfg_stat: tuple[int, int] | None = None
+        self._last_external_cfg_stat: tuple[int, int] | None = None
         self._prev_blocked: set[str] | None = None
         self.title = "AI Quotas"
+
+    def _save_cfg(self):
+        providers.save_config(self.cfg)
+        try:
+            st = providers.CONFIG_FILE.stat()
+            self._self_saved_cfg_stat = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            pass
 
     def _check_reset_notifications(self, state: dict):
         accounts = (state or {}).get("accounts") or []
@@ -530,20 +590,57 @@ class WidgetController:
         if self.cfg.get("compact"):
             return COMPACT_W, COMPACT_H
         _, top, _, bottom = _get_work_area()
-        max_h = max(520, (bottom - top) - (MARGIN * 2))
-        count = len((self.latest_state or {}).get("accounts") or [])
-        if count <= 6:
+        max_h = max(EXPANDED_MIN_H, (bottom - top) - (MARGIN * 2))
+        accounts = (self.latest_state or {}).get("accounts") or []
+        if self._fitted_height is not None and len(accounts) == self.last_account_count:
+            h = max(EXPANDED_MIN_H, min(self._fitted_height, max_h))
+            return EXPANDED_W, h
+        count = len(accounts)
+        if count == 0:
             h = EXPANDED_H
         else:
-            h = EXPANDED_H + (count - 6) * 44
-        return EXPANDED_W, min(h, max_h)
+            groups = len({a.get("provider") for a in accounts if a.get("provider")})
+            notices = sum(1 for a in accounts if a.get("stale") or _account_is_blocked(a)) + min(groups, 2)
+            h = 112 + groups * 52 + count * 48 + notices * 18
+        return EXPANDED_W, max(EXPANDED_MIN_H, min(h, max_h))
 
     def _maybe_resize_for_accounts(self, state: dict):
         count = len((state or {}).get("accounts") or [])
         if count != self.last_account_count:
             self.last_account_count = count
+            self._fitted_height = None
             if not self.cfg.get("compact"):
                 self._apply_size_and_corner(reanchor=True)
+
+    def fit_height(self, height: int):
+        if not self.window or self.cfg.get("compact"):
+            return {"ok": False}
+        try:
+            desired = int(round(float(height)))
+        except Exception:
+            return {"ok": False}
+        _, top, _, bottom = _get_work_area()
+        max_h = max(EXPANDED_MIN_H, (bottom - top) - (MARGIN * 2))
+        target_h = max(EXPANDED_MIN_H, min(desired, max_h))
+        if abs(target_h - self._last_expanded_h) < 4:
+            self._fitted_height = target_h
+            return {"ok": True, "height": self._last_expanded_h}
+        self._fitted_height = target_h
+        self._last_expanded_h = target_h
+        try:
+            self.window.resize(EXPANDED_W, target_h)
+            x, y = _corner_coords(self.cfg.get("corner", "bottom-right"), EXPANDED_W, target_h)
+            self.window.move(x, y)
+            _apply_win11_polish(
+                self.title,
+                bool(self.cfg.get("always_on_top", True)),
+                self.cfg.get("theme", "dark"),
+                show=self.visible,
+            )
+            return {"ok": True, "height": target_h}
+        except Exception as exc:
+            _log(f"fit_height({height}) failed: {exc}")
+            return {"ok": False}
 
     def _enrich_state(self, state: dict) -> dict:
         status = _startup_status()
@@ -553,8 +650,8 @@ class WidgetController:
 
     def _push_to_ui(self, state: dict):
         state = self._enrich_state(state)
-        if isinstance(state.get("config"), dict):
-            self.cfg = state["config"]
+        self.cfg = providers.load_config()
+        state["config"] = providers.public_config(self.cfg)
         self.latest_state = state
         self._check_reset_notifications(state)
         self._maybe_resize_for_accounts(state)
@@ -569,6 +666,8 @@ class WidgetController:
         if not self.window:
             return
         w, h = self._dims()
+        if not self.cfg.get("compact"):
+            self._last_expanded_h = h
         try:
             self.window.resize(w, h)
             if reanchor:
@@ -586,7 +685,8 @@ class WidgetController:
     # --- JS API exposed via pywebview ---
     def get_state(self, force: bool = False):
         state = self._enrich_state(providers.collect_all(force=bool(force)))
-        self.cfg = state["config"]
+        self.cfg = providers.load_config()
+        state["config"] = providers.public_config(self.cfg)
         self.latest_state = state
         self._check_reset_notifications(state)
         self._maybe_resize_for_accounts(state)
@@ -595,37 +695,50 @@ class WidgetController:
     def toggle_compact(self):
         self.cfg = providers.load_config()
         self.cfg["compact"] = not bool(self.cfg.get("compact"))
-        providers.save_config(self.cfg)
+        self._save_cfg()
+        if not self.cfg["compact"]:
+            self._fitted_height = None
+            self._last_expanded_h = 0
         self._apply_size_and_corner(reanchor=True)
         if self.latest_state:
-            self.latest_state["config"] = self.cfg
+            self.latest_state["config"] = providers.public_config(self.cfg)
             return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def toggle_pin(self):
         self.cfg = providers.load_config()
         self.cfg["always_on_top"] = not bool(self.cfg.get("always_on_top", True))
-        providers.save_config(self.cfg)
+        self._save_cfg()
         if self.window:
             try:
                 self.window.on_top = self.cfg["always_on_top"]
             except Exception:
                 pass
-        _apply_win11_polish(self.title, self.cfg["always_on_top"], self.cfg.get("theme", "dark"))
+        _apply_win11_polish(
+            self.title,
+            self.cfg["always_on_top"],
+            self.cfg.get("theme", "dark"),
+            show=self.visible,
+        )
         if self.latest_state:
-            self.latest_state["config"] = self.cfg
+            self.latest_state["config"] = providers.public_config(self.cfg)
             return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def toggle_theme(self):
         self.cfg = providers.load_config()
         self.cfg["theme"] = "light" if self.cfg.get("theme") == "dark" else "dark"
-        providers.save_config(self.cfg)
+        self._save_cfg()
         if self.tray:
             self.tray.icon = _create_tray_icon_image(self.cfg["theme"])
-        _apply_win11_polish(self.title, bool(self.cfg.get("always_on_top", True)), self.cfg["theme"])
+        _apply_win11_polish(
+            self.title,
+            bool(self.cfg.get("always_on_top", True)),
+            self.cfg["theme"],
+            show=self.visible,
+        )
         if self.latest_state:
-            self.latest_state["config"] = self.cfg
+            self.latest_state["config"] = providers.public_config(self.cfg)
             return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
@@ -644,30 +757,42 @@ class WidgetController:
     def toggle_only_free(self):
         self.cfg = providers.load_config()
         self.cfg["only_free"] = not bool(self.cfg.get("only_free", False))
-        providers.save_config(self.cfg)
+        self._save_cfg()
         if self.latest_state:
-            self.latest_state["config"] = self.cfg
+            self.latest_state["config"] = providers.public_config(self.cfg)
             return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def toggle_notify_on_reset(self):
         self.cfg = providers.load_config()
         self.cfg["notify_on_reset"] = not bool(self.cfg.get("notify_on_reset", True))
-        providers.save_config(self.cfg)
+        self._save_cfg()
         if self.tray:
             try:
                 self.tray.update_menu()
             except Exception:
                 pass
         if self.latest_state:
-            self.latest_state["config"] = self.cfg
+            self.latest_state["config"] = providers.public_config(self.cfg)
             return self._enrich_state(self.latest_state)
         return self.get_state(False)
 
     def set_alias(self, account_id: str, new_name: str):
         self.cfg = providers.load_config()
-        self.cfg.setdefault("aliases", {})[account_id] = new_name.strip()
-        providers.save_config(self.cfg)
+        clean = (new_name or "").strip()
+        aliases = self.cfg.setdefault("aliases", {})
+        if clean:
+            aliases[account_id] = clean
+        else:
+            aliases.pop(account_id, None)
+        self._save_cfg()
+        if self.latest_state:
+            self.latest_state["config"] = providers.public_config(self.cfg)
+            if clean:
+                for acct in self.latest_state.get("accounts") or []:
+                    if acct.get("id") == account_id:
+                        acct["label"] = clean
+                        break
         return {"ok": True}
 
     def start_codex_login(self):
@@ -748,7 +873,7 @@ class WidgetController:
     def snap_corner(self, corner: str):
         self.cfg = providers.load_config()
         self.cfg["corner"] = corner
-        providers.save_config(self.cfg)
+        self._save_cfg()
         self._apply_size_and_corner(reanchor=True)
         self.show_window()
 
@@ -777,15 +902,25 @@ class WidgetController:
     def _auth_sig(self):
         enabled = self.cfg.get("enabled_providers") or []
         parts = []
+        try:
+            st = providers.CONFIG_FILE.stat()
+            cfg_stat = (st.st_mtime_ns, st.st_size)
+            if cfg_stat != self._self_saved_cfg_stat:
+                self._last_external_cfg_stat = cfg_stat
+            if self._last_external_cfg_stat is not None:
+                parts.append(("config", self._last_external_cfg_stat))
+        except Exception:
+            pass
+        if "codex" in enabled or "antigravity" in enabled:
+            try:
+                st = providers.T3_SETTINGS.stat()
+                parts.append(("t3settings", st.st_mtime_ns, st.st_size))
+            except Exception:
+                pass
         if "codex" in enabled:
             try:
                 st = providers.CODEX_ACTIVE_AUTH.stat()
                 parts.append(("codex", st.st_mtime_ns, st.st_size))
-            except Exception:
-                pass
-            try:
-                st = providers.T3_SETTINGS.stat()
-                parts.append(("t3settings", st.st_mtime_ns, st.st_size))
             except Exception:
                 pass
             for p in providers._codex_shadow_home_auth_files():
@@ -836,7 +971,11 @@ class WidgetController:
             auth_changed = sig is not None and sig != last_sig
             if auth_changed:
                 last_sig = sig
-            if auth_changed or (now - last_poll) >= POLL_INTERVAL_SEC:
+            expired_retry = (
+                (now - last_poll) >= EXPIRED_RESET_RETRY_SEC
+                and _has_expired_blocked_window(self.latest_state)
+            )
+            if auth_changed or expired_retry or (now - last_poll) >= POLL_INTERVAL_SEC:
                 last_poll = now
                 try:
                     state = providers.collect_all(force=False)
@@ -910,6 +1049,8 @@ class WidgetController:
     def run(self):
         _set_app_user_model_id()
         w, h = self._dims()
+        if not self.cfg.get("compact"):
+            self._last_expanded_h = h
         x, y = _corner_coords(self.cfg.get("corner", "bottom-right"), w, h)
         _log(f"run() creating window at ({x},{y}) size=({w},{h}) exe={sys.executable}")
         bg = "#111113" if self.cfg.get("theme", "dark") == "dark" else "#F5F5F7"
@@ -928,7 +1069,16 @@ class WidgetController:
             on_top=bool(self.cfg.get("always_on_top", True)),
             background_color=bg,
         )
-        self.window.events.shown += lambda: _log(f"event: shown hwnd={_find_window_hwnd(self.title)}")
+        def on_shown():
+            _log(f"event: shown hwnd={_find_window_hwnd(self.title)}")
+            _apply_win11_polish(
+                self.title,
+                bool(self.cfg.get("always_on_top", True)),
+                self.cfg.get("theme", "dark"),
+                show=self.visible,
+            )
+
+        self.window.events.shown += on_shown
         self.window.events.loaded += lambda: _log(f"event: loaded hwnd={_find_window_hwnd(self.title)}")
         self.window.events.closing += lambda: _log("event: closing")
         self.window.events.closed += lambda: _log("event: closed")

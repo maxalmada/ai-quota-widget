@@ -35,21 +35,27 @@ OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token"
 OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 AG_SANDBOX_HOST = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 AG_DAILY_HOST = "https://daily-cloudcode-pa.googleapis.com"
 AG_PROD_HOST = "https://cloudcode-pa.googleapis.com"
-AG_USER_AGENT = "antigravity/hub/2.10.0"
-AG_USER_AGENT_FALLBACK = "antigravity/99.0.0"
+AG_USER_AGENT = "antigravity/hub/2.30.0"
+AG_USER_AGENT_FALLBACK = "antigravity/hub/99.0.0"
 
 # Minimum seconds between live Anthropic OAuth usage calls to avoid HTTP 429
 CLAUDE_MIN_POLL_SEC = 180
 CLAUDE_FORCE_MIN_SEC = 35
+AG_INVALID_GRANT_BACKOFF_SEC = 600
 BUILTIN_PROVIDERS = ("codex", "antigravity", "claude", "opencode")
+_SENSITIVE_CONFIG_KEYS = frozenset({"antigravity_oauth"})
 
 _lock = threading.RLock()
 # Serializes whole refresh cycles: concurrent cycles would spend the same single-use Codex refresh
 # token twice and overwrite each other's cache (losing the Claude poll timestamp).
 _collect_lock = threading.RLock()
+# In-memory cache of refreshed Antigravity access tokens: (tok_file_key, rt_hash) -> (access_token, exp_ts)
+_ag_token_cache: dict[tuple[str, str], tuple[str, float]] = {}
+_ag_refresh_backoff: dict[tuple[str, str], float] = {}
 
 
 def ensure_dirs():
@@ -152,6 +158,13 @@ def save_config(cfg):
         save_json(CONFIG_FILE, cfg)
 
 
+def public_config(cfg: dict) -> dict:
+    """Return a copy of config safe to expose to the WebView UI (never leaks local OAuth secrets)."""
+    if not isinstance(cfg, dict):
+        return default_config()
+    return {k: v for k, v in cfg.items() if k not in _SENSITIVE_CONFIG_KEYS}
+
+
 def load_cache():
     with _lock:
         return load_json(CACHE_FILE, {"accounts": {}, "meta": {}})
@@ -245,7 +258,7 @@ def sync_active_codex_profile() -> str | None:
     if not CODEX_ACTIVE_AUTH.exists():
         return None
     try:
-        data = json.loads(CODEX_ACTIVE_AUTH.read_text(encoding="utf-8"))
+        data = json.loads(CODEX_ACTIVE_AUTH.read_text(encoding="utf-8-sig"))
         meta = _extract_codex_meta(data)
         profile_key = meta["profile_key"]
         if not profile_key:
@@ -254,7 +267,7 @@ def sync_active_codex_profile() -> str | None:
         should_write = True
         if profile_path.exists():
             try:
-                old = json.loads(profile_path.read_text(encoding="utf-8"))
+                old = json.loads(profile_path.read_text(encoding="utf-8-sig"))
                 old_exp = _extract_codex_meta(old).get("exp") or 0
                 new_exp = meta.get("exp") or 0
                 if old_exp > new_exp and old.get("tokens", {}).get("access_token"):
@@ -468,7 +481,7 @@ def _discover_codex_profiles_detailed() -> tuple[dict[str, tuple[pathlib.Path, d
         if not p.exists():
             continue
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
+            d = json.loads(p.read_text(encoding="utf-8-sig"))
             pkey = _register(p, d, prefer_live=True)
             if pkey:
                 prev = instance_meta.get(pkey) or {}
@@ -484,7 +497,7 @@ def _discover_codex_profiles_detailed() -> tuple[dict[str, tuple[pathlib.Path, d
         if not p.exists():
             continue
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
+            d = json.loads(p.read_text(encoding="utf-8-sig"))
             pkey = _register(p, d, prefer_live=True)
             if pkey and p.resolve() != CODEX_ACTIVE_AUTH.resolve():
                 prev = instance_meta.get(pkey) or {}
@@ -498,7 +511,7 @@ def _discover_codex_profiles_detailed() -> tuple[dict[str, tuple[pathlib.Path, d
     # 3. Read managed profiles (and migrate any legacy account_id-only filenames)
     for p in list(CODEX_PROFILES_DIR.glob("*.json")):
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
+            d = json.loads(p.read_text(encoding="utf-8-sig"))
             meta = _extract_codex_meta(d)
             pkey = meta["profile_key"]
             if not pkey:
@@ -524,7 +537,7 @@ def _discover_codex_profiles_detailed() -> tuple[dict[str, tuple[pathlib.Path, d
     if T3_CODEX_ROOT.exists():
         for p in T3_CODEX_ROOT.glob("*/shadow/auth.json"):
             try:
-                d = json.loads(p.read_text(encoding="utf-8"))
+                d = json.loads(p.read_text(encoding="utf-8-sig"))
                 _register(p, d, prefer_live=False)
             except Exception:
                 continue
@@ -906,6 +919,133 @@ def _remove_codex_account(uid: str) -> dict:
 # 2. GOOGLE AI PRO / ANTIGRAVITY
 # ---------------------------------------------------------------------------
 
+def _parse_iso_ts(raw: str | None) -> float:
+    if not isinstance(raw, str) or not raw:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return 0.0
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _antigravity_oauth_client(cfg: dict) -> tuple[str, str] | None:
+    """Return local (client_id, client_secret) if configured via env or local config.json."""
+    cid = (os.environ.get("ANTIGRAVITY_OAUTH_CLIENT_ID") or "").strip()
+    csec = (os.environ.get("ANTIGRAVITY_OAUTH_CLIENT_SECRET") or "").strip()
+    if cid and csec:
+        return cid, csec
+    raw = cfg.get("antigravity_oauth")
+    if isinstance(raw, dict):
+        cid = str(raw.get("client_id") or "").strip()
+        csec = str(raw.get("client_secret") or "").strip()
+        if cid and csec:
+            return cid, csec
+    return None
+
+
+def _refresh_antigravity_token(tok_file: pathlib.Path, refresh_token: str, cfg: dict) -> tuple[str | None, str | None]:
+    """Refresh Google OAuth access token in memory without touching T3 Code's auth file.
+    Returns (access_token, error_note)."""
+    creds = _antigravity_oauth_client(cfg)
+    if not creds:
+        return None, "Abra esta conta no T3 para renovar"
+    cid, csec = creds
+    rt_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:16]
+    cache_key = (str(tok_file).lower(), rt_hash)
+    now = time.time()
+    with _lock:
+        backoff_until = _ag_refresh_backoff.get(cache_key, 0.0)
+        if now < backoff_until:
+            return None, "Sessão expirada (abra no T3)"
+    body = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": cid,
+            "client_secret": csec,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        GOOGLE_TOKEN_URL,
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        new_access = res.get("access_token")
+        if not isinstance(new_access, str) or not new_access:
+            return None, "Abra esta conta no T3 para renovar"
+        expires_in = res.get("expires_in")
+        ttl = float(expires_in) if isinstance(expires_in, (int, float)) and expires_in > 0 else 3600.0
+        exp_ts = now + ttl
+        with _lock:
+            _ag_token_cache[cache_key] = (new_access, exp_ts)
+            _ag_refresh_backoff.pop(cache_key, None)
+        return new_access, None
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        if e.code == 400 and "invalid_grant" in err_body:
+            with _lock:
+                _ag_token_cache.pop(cache_key, None)
+                _ag_refresh_backoff[cache_key] = now + AG_INVALID_GRANT_BACKOFF_SEC
+            return None, "Sessão expirada (abra no T3)"
+        return None, f"HTTP {e.code} ao renovar"
+    except Exception:
+        return None, "Sem conexão"
+
+
+def _resolve_antigravity_access(tok_file: pathlib.Path, tok: dict, cfg: dict) -> tuple[str | None, str | None, bool]:
+    """Pick a valid access token from disk or in-memory refresh cache, refreshing if expired.
+    Returns (access_token, error_note, was_refreshed)."""
+    disk_access = tok.get("access_token") if isinstance(tok, dict) else None
+    refresh_token = tok.get("refresh_token") if isinstance(tok, dict) else None
+    disk_exp = _parse_iso_ts(tok.get("expiry") if isinstance(tok, dict) else None)
+    now = time.time()
+
+    if isinstance(disk_access, str) and disk_access and (disk_exp == 0.0 or disk_exp - now > 120):
+        return disk_access, None, False
+
+    if isinstance(refresh_token, str) and refresh_token:
+        rt_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:16]
+        cache_key = (str(tok_file).lower(), rt_hash)
+        with _lock:
+            cached = _ag_token_cache.get(cache_key)
+        if cached and cached[1] - now > 120:
+            return cached[0], None, False
+        refreshed, err_note = _refresh_antigravity_token(tok_file, refresh_token, cfg)
+        if refreshed:
+            return refreshed, None, True
+        if isinstance(disk_access, str) and disk_access:
+            # Fall back to disk token once if refresh is not configured or temporarily offline
+            return disk_access, err_note, False
+        return None, err_note, False
+
+    if isinstance(disk_access, str) and disk_access:
+        return disk_access, None, False
+    return None, "Sem token (abra esta conta no T3)", False
+
+
+def _antigravity_tier_label(lc: dict) -> str:
+    tier_id = str(((lc.get("paidTier") or {}).get("id")) or ((lc.get("currentTier") or {}).get("id")) or "").strip().lower()
+    mapping = {
+        "g1-ultra-tier": "Ultra",
+        "g1-pro-tier": "Pro",
+        "g1-plus-tier": "Plus",
+        "standard-tier": "Standard",
+        "free-tier": "Free",
+    }
+    return mapping.get(tier_id, "")
+
+
 def _extract_remaining_fraction(bucket: dict, reset_at: str | None) -> float | None:
     remaining_data = bucket.get("remaining")
     if not isinstance(remaining_data, dict):
@@ -922,14 +1062,14 @@ def _extract_remaining_fraction(bucket: dict, reset_at: str | None) -> float | N
 def _gemini_summary_quotas(summary: dict) -> tuple[dict | None, dict | None]:
     quotas_5h = []
     quotas_weekly = []
+    third_party_parts = []
     for group in summary.get("groups") or []:
         name = str(group.get("displayName") or "")
+        desc = str(group.get("description") or "").strip()
         for bucket in group.get("buckets") or []:
             bucket_id = str(bucket.get("bucketId") or "").lower()
             window = str(bucket.get("window") or "").lower()
-            if window not in ("5h", "weekly") or bucket_id.startswith("3p-"):
-                continue
-            if "gemini" not in name.lower() and not bucket_id.startswith("gemini-"):
+            if window not in ("5h", "weekly"):
                 continue
             remaining_data = bucket.get("remaining")
             if not isinstance(remaining_data, dict):
@@ -939,22 +1079,34 @@ def _gemini_summary_quotas(summary: dict) -> tuple[dict | None, dict | None]:
             if remaining is None:
                 continue
             used = round(max(0.0, min(100.0, (1.0 - remaining) * 100.0)), 1)
+            if bucket_id.startswith("3p-"):
+                third_party_parts.append(f"{'5h' if window == '5h' else 'Semanal'} {used:.0f}%")
+                continue
+            if "gemini" not in name.lower() and not bucket_id.startswith("gemini-"):
+                continue
+            detail = f" · {desc}" if desc else ""
             if window == "5h":
                 quotas_5h.append({
                     "used_percent": used,
                     "reset_at": reset_at,
-                    "tooltip": f"{name or 'Gemini'} 5h: {used:.0f}% usado",
+                    "tooltip": f"{name or 'Gemini'} 5h: {used:.0f}% usado{detail}",
                     "source": "gemini-5h",
                 })
             else:
                 quotas_weekly.append({
                     "used_percent": used,
                     "reset_at": reset_at,
-                    "tooltip": f"{name or 'Gemini'} semanal: {used:.0f}% usado",
+                    "tooltip": f"{name or 'Gemini'} semanal: {used:.0f}% usado{detail}",
                     "source": "gemini-weekly",
                 })
     win5 = max(quotas_5h, key=lambda q: q["used_percent"], default=None)
     winw = max(quotas_weekly, key=lambda q: q["used_percent"], default=None)
+    if third_party_parts:
+        tp_note = " | Claude/GPT: " + ", ".join(third_party_parts)
+        if win5 is not None:
+            win5["tooltip"] += tp_note
+        if winw is not None:
+            winw["tooltip"] += tp_note
     return win5, winw
 
 
@@ -969,11 +1121,15 @@ def _t3_antigravity_labels() -> dict[str, str]:
     if not isinstance(settings, dict):
         return {}
     raw_instances = settings.get("providerInstances")
-    if not isinstance(raw_instances, dict):
+    if isinstance(raw_instances, dict):
+        entries = list(raw_instances.items())
+    elif isinstance(raw_instances, list):
+        entries = [(str(inst.get("id") or ""), inst) for inst in raw_instances if isinstance(inst, dict)]
+    else:
         return {}
     labels: dict[str, str] = {}
-    for inst_id, inst in raw_instances.items():
-        if not isinstance(inst, dict):
+    for inst_id, inst in entries:
+        if not isinstance(inst, dict) or not inst_id:
             continue
         driver = str(inst.get("driver") or inst.get("driverKind") or "").lower()
         if driver != "antigravity" and not str(inst_id).lower().startswith("antigravity"):
@@ -991,26 +1147,28 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
     if not tok_file.exists():
         return None
     try:
-        d = json.loads(tok_file.read_text(encoding="utf-8"))
+        d = json.loads(tok_file.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
 
     email = d.get("id_token_email") or sub_dir.name[:10]
     uid = f"ag:{email}"
     label = cfg.get("aliases", {}).get(uid) or t3_label or _short_email(email)
-    tok = d.get("token") or {}
-    access = tok.get("access_token") if isinstance(tok, dict) else None
+    tok = d.get("token") if isinstance(d.get("token"), dict) else {}
+    refresh_token = tok.get("refresh_token") if isinstance(tok.get("refresh_token"), str) else ""
+    access, pre_err, already_refreshed = _resolve_antigravity_access(tok_file, tok, cfg)
 
     if not access:
-        # The account is still signed in on T3 but its token file carries no usable access token:
-        # keep it visible (last reading, if any) instead of dropping it from the list.
-        note = "Sem token (abra esta conta no T3)"
+        note = pre_err or "Sem token (abra esta conta no T3)"
         cached = (cache.get("accounts") or {}).get(uid)
         if cached:
             out = dict(cached)
             out["label"] = label
+            out["has_own_instance"] = True
             out["stale"] = True
             out["status_note"] = note
+            if (out.get("window_weekly") or {}).get("source") != "gemini-weekly":
+                out["window_weekly"] = None
             return out
         return {
             "id": uid,
@@ -1019,109 +1177,129 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
             "email": email,
             "subtitle": _short_email(email),
             "is_active": False,
+            "has_own_instance": True,
             "stale": True,
             "status_note": note,
             "window_5h": None,
             "window_weekly": None,
         }
 
-    headers = {
-        "Authorization": f"Bearer {access}",
-        "Content-Type": "application/json",
-        "User-Agent": AG_USER_AGENT,
-    }
+    def _query_quota(bearer: str) -> tuple[dict | None, dict | None, str, str | None, bool]:
+        """Query Antigravity quota endpoints. Returns (win5, winw, tier_label, err_note, got_401)."""
+        headers = {
+            "Authorization": f"Bearer {bearer}",
+            "Content-Type": "application/json",
+            "User-Agent": AG_USER_AGENT,
+        }
+        w5 = None
+        ww = None
+        tier = ""
+        err = None
+        got_401 = False
 
-    win5 = None
-    winw = None
-    err_note = None
-
-    # Antigravity tracks real Gemini usage on the daily hosts; AG_PROD_HOST returns unused placeholder quotas.
-    for host in (AG_SANDBOX_HOST, AG_DAILY_HOST):
-        try:
-            _, lc = _http_json(
-                f"{host}/v1internal:loadCodeAssist",
-                headers,
-                method="POST",
-                payload={"metadata": {"ideType": "ANTIGRAVITY"}},
-                timeout=10,
-            )
-            proj = lc.get("cloudaicompanionProject") or "aicode-consumers"
-
+        # Antigravity tracks real Gemini usage on the daily hosts; AG_PROD_HOST returns unused placeholder quotas.
+        for host in (AG_SANDBOX_HOST, AG_DAILY_HOST):
             try:
-                _, qs = _http_json(
-                    f"{host}/v1internal:retrieveUserQuotaSummary",
+                _, lc = _http_json(
+                    f"{host}/v1internal:loadCodeAssist",
                     headers,
                     method="POST",
-                    payload={"project": proj},
+                    payload={"metadata": {"ideType": "ANTIGRAVITY"}},
                     timeout=10,
                 )
-                s5, sw = _gemini_summary_quotas(qs)
-                if s5 is None and sw is None and AG_USER_AGENT_FALLBACK != AG_USER_AGENT:
-                    fb_headers = dict(headers, **{"User-Agent": AG_USER_AGENT_FALLBACK})
-                    _, qs_fb = _http_json(
+                proj = lc.get("cloudaicompanionProject") or "aicode-consumers"
+                tier = _antigravity_tier_label(lc)
+
+                try:
+                    _, qs = _http_json(
                         f"{host}/v1internal:retrieveUserQuotaSummary",
-                        fb_headers,
+                        headers,
                         method="POST",
                         payload={"project": proj},
                         timeout=10,
                     )
-                    s5, sw = _gemini_summary_quotas(qs_fb)
-                if s5 is not None:
-                    win5 = s5
-                if sw is not None:
-                    winw = sw
-            except urllib.error.HTTPError as e:
-                if e.code == 401:
-                    raise
-            except Exception:
-                pass
+                    s5, sw = _gemini_summary_quotas(qs)
+                    if s5 is None and sw is None and AG_USER_AGENT_FALLBACK != AG_USER_AGENT:
+                        fb_headers = dict(headers, **{"User-Agent": AG_USER_AGENT_FALLBACK})
+                        _, qs_fb = _http_json(
+                            f"{host}/v1internal:retrieveUserQuotaSummary",
+                            fb_headers,
+                            method="POST",
+                            payload={"project": proj},
+                            timeout=10,
+                        )
+                        s5, sw = _gemini_summary_quotas(qs_fb)
+                    if s5 is not None:
+                        w5 = s5
+                    if sw is not None:
+                        ww = sw
+                except urllib.error.HTTPError as e:
+                    if e.code == 401:
+                        raise
+                except Exception:
+                    pass
 
-            # Fallback to per-model buckets if summary did not return gemini-5h.
-            # Accounts on weekly-only tiers return 7-day resetTime here, so do not mislabel them as 5h.
-            if win5 is None:
-                _, rq = _http_json(
-                    f"{host}/v1internal:retrieveUserQuota",
-                    headers,
-                    method="POST",
-                    payload={"project": proj},
-                    timeout=10,
-                )
-                gemini_buckets = []
-                for b in rq.get("buckets") or []:
-                    if not str(b.get("modelId", "")).startswith("gemini-"):
-                        continue
-                    rem = _extract_remaining_fraction(b, b.get("resetTime"))
-                    if rem is not None:
-                        gemini_buckets.append((rem, b))
-                if gemini_buckets:
-                    rem, worst = min(gemini_buckets, key=lambda item: item[0])
-                    used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
-                    reset_time = worst.get("resetTime")
-                    if _reset_is_weekly(reset_time):
-                        if winw is None:
-                            winw = {
+                # Fallback to per-model buckets ONLY when summary returned neither 5h nor weekly.
+                # Plus/weekly-only tiers intentionally omit 5h; calling retrieveUserQuota for them
+                # wastes requests and risks mislabeling the last day of a weekly window (<24h) as 5h.
+                if w5 is None and ww is None:
+                    _, rq = _http_json(
+                        f"{host}/v1internal:retrieveUserQuota",
+                        headers,
+                        method="POST",
+                        payload={"project": proj},
+                        timeout=10,
+                    )
+                    gemini_buckets = []
+                    for b in rq.get("buckets") or []:
+                        if not str(b.get("modelId", "")).startswith("gemini-"):
+                            continue
+                        rem = _extract_remaining_fraction(b, b.get("resetTime"))
+                        if rem is not None:
+                            gemini_buckets.append((rem, b))
+                    if gemini_buckets:
+                        rem, worst = min(gemini_buckets, key=lambda item: item[0])
+                        used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
+                        reset_time = worst.get("resetTime")
+                        if _reset_is_weekly(reset_time):
+                            ww = {
                                 "used_percent": used,
                                 "reset_at": reset_time,
                                 "tooltip": f"Gemini semanal: {used:.0f}% usado ({worst.get('modelId')})",
                                 "source": "gemini-weekly",
                             }
-                    else:
-                        win5 = {
-                            "used_percent": used,
-                            "reset_at": reset_time,
-                            "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
-                        }
+                        else:
+                            w5 = {
+                                "used_percent": used,
+                                "reset_at": reset_time,
+                                "tooltip": f"Gemini 5h: {used:.0f}% usado ({worst.get('modelId')})",
+                            }
 
-            if win5 is not None or winw is not None:
-                err_note = None
-                break
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                err_note = "Abra esta conta no T3 para renovar"
-                break
-            err_note = f"HTTP {e.code}"
-        except Exception:
-            err_note = "Sem conexão"
+                if w5 is not None or ww is not None:
+                    err = None
+                    break
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    got_401 = True
+                    err = "Abra esta conta no T3 para renovar"
+                    break
+                err = f"HTTP {e.code}"
+            except Exception:
+                err = "Sem conexão"
+        return w5, ww, tier, err, got_401
+
+    win5, winw, tier_label, err_note, got_401 = _query_quota(access)
+    if got_401 and refresh_token and not already_refreshed:
+        refreshed, refresh_err = _refresh_antigravity_token(tok_file, refresh_token, cfg)
+        if refreshed:
+            win5, winw, tier_label, err_note, _ = _query_quota(refreshed)
+        elif refresh_err:
+            err_note = refresh_err
+    elif got_401 and pre_err:
+        err_note = pre_err
+
+    short_mail = _short_email(email)
+    subtitle = f"{tier_label} · {short_mail}" if tier_label and short_mail else (tier_label or short_mail)
 
     if win5 is not None or winw is not None:
         rec = {
@@ -1129,8 +1307,10 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
             "provider": "antigravity",
             "label": label,
             "email": email,
-            "subtitle": _short_email(email),
+            "subtitle": subtitle,
+            "tier": tier_label,
             "is_active": False,
+            "has_own_instance": True,
             "stale": False,
             "status_note": "",
             "window_5h": win5,
@@ -1143,6 +1323,7 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
     if cached:
         out = dict(cached)
         out["label"] = label
+        out["has_own_instance"] = True
         out["stale"] = True
         out["status_note"] = err_note or "Expirada"
         if (out.get("window_weekly") or {}).get("source") != "gemini-weekly":
@@ -1154,8 +1335,10 @@ def _fetch_one_antigravity(sub_dir: pathlib.Path, cfg: dict, cache: dict, t3_lab
         "provider": "antigravity",
         "label": label,
         "email": email,
-        "subtitle": _short_email(email),
+        "subtitle": subtitle,
+        "tier": tier_label,
         "is_active": False,
+        "has_own_instance": True,
         "stale": True,
         "status_note": err_note or "Sem dados",
         "window_5h": None,
@@ -1171,7 +1354,7 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
     if not CLAUDE_CREDS.exists():
         return []
     try:
-        creds = json.loads(CLAUDE_CREDS.read_text(encoding="utf-8"))
+        creds = json.loads(CLAUDE_CREDS.read_text(encoding="utf-8-sig"))
     except Exception:
         return []
 
@@ -1290,14 +1473,14 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
             "window_5h": {
                 "used_percent": fh_pct,
                 "reset_at": fh_rst,
-                "tooltip": f"Sessão 5h: {fh_pct}%",
+                "tooltip": f"Sessão 5h: {fh_pct:.0f}%",
             }
             if fh_pct is not None
             else None,
             "window_weekly": {
                 "used_percent": sd_pct,
                 "reset_at": sd_rst,
-                "tooltip": f"Semanal 7d: {sd_pct}%",
+                "tooltip": f"Semanal 7d: {sd_pct:.0f}%",
             }
             if sd_pct is not None
             else None,
@@ -1335,18 +1518,24 @@ def _fetch_claude(cfg: dict, cache: dict, force: bool = False) -> list[dict]:
 def _read_opencode_go_key() -> str | None:
     if not OPENCODE_DB.exists():
         return None
+    con = None
     try:
         con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=3)
         rows = con.execute(
             "SELECT value FROM credential WHERE integration_id = 'opencode-go' AND active = 1 ORDER BY time_updated DESC LIMIT 1"
         ).fetchall()
-        con.close()
         if not rows:
             return None
         val = json.loads(rows[0][0])
         return val.get("key") or val.get("apiKey") or val.get("token")
     except Exception:
         return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
 
 
 def _fetch_opencode(cfg: dict, cache: dict) -> list[dict]:
@@ -1516,16 +1705,10 @@ def _discover_antigravity_dirs() -> list[pathlib.Path]:
         if not tok_file.exists():
             continue
         try:
-            d = json.loads(tok_file.read_text(encoding="utf-8"))
+            d = json.loads(tok_file.read_text(encoding="utf-8-sig"))
             email = str(d.get("id_token_email") or sub.name).strip().lower()
             tok = d.get("token") or {}
-            exp_ts = 0.0
-            exp_raw = tok.get("expiry") if isinstance(tok, dict) else None
-            if isinstance(exp_raw, str) and exp_raw:
-                try:
-                    exp_ts = datetime.fromisoformat(exp_raw.replace("Z", "+00:00")).timestamp()
-                except ValueError:
-                    pass
+            exp_ts = _parse_iso_ts(tok.get("expiry") if isinstance(tok, dict) else None)
             mtime = tok_file.stat().st_mtime
             prev = by_email.get(email)
             if prev is None or (exp_ts, mtime) > (prev[0], prev[1]):
@@ -1616,7 +1799,7 @@ def _collect_all(force: bool = False) -> dict:
     return {
         "accounts": results_codex + results_ag + results_claude + results_opencode + custom_accounts,
         "custom_groups": custom_groups,
-        "config": cfg,
+        "config": public_config(cfg),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 

@@ -143,7 +143,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 11px 13px 9px;
+      padding: 8px 13px 6px;
       background: var(--bg-chrome);
       gap: 8px;
       flex-shrink: 0;
@@ -280,7 +280,7 @@
 
     /* ================= SEGMENTED CONTROL (macOS Filter) ================= */
     .seg-wrap {
-      padding: 0 13px 9px;
+      padding: 0 13px 6px;
       flex-shrink: 0;
     }
 
@@ -395,10 +395,10 @@
       flex: 1;
       overflow-y: auto;
       overflow-x: hidden;
-      padding: 2px 13px 10px;
+      padding: 1px 13px 6px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 7px;
       container-type: inline-size;
       container-name: panel;
     }
@@ -414,7 +414,7 @@
     .section {
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 3px;
     }
 
     .section-head {
@@ -422,7 +422,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 0 4px;
-      min-height: 20px;
+      min-height: 18px;
       gap: 8px;
     }
 
@@ -501,9 +501,9 @@
       display: grid;
       grid-template-columns: minmax(128px, 1.55fr) minmax(0, 1fr) minmax(0, 1fr) 20px;
       column-gap: 8px;
-      row-gap: 5px;
-      padding: 7px 12px 4px;
-      font-size: 11px;
+      row-gap: 2px;
+      padding: 4px 12px 2px;
+      font-size: 10.5px;
       font-weight: 600;
       letter-spacing: 0.04em;
       text-transform: uppercase;
@@ -516,9 +516,9 @@
       display: grid;
       grid-template-columns: minmax(128px, 1.55fr) minmax(0, 1fr) minmax(0, 1fr) 20px;
       column-gap: 8px;
-      row-gap: 5px;
+      row-gap: 2px;
       align-items: center;
-      padding: 8px 12px;
+      padding: 5.5px 12px;
       transition: background-color 140ms ease;
     }
     .row + .row::before {
@@ -543,7 +543,7 @@
       display: flex;
       flex-direction: column;
       min-width: 0;
-      gap: 2px;
+      gap: 1px;
     }
 
     .acct-top {
@@ -565,6 +565,11 @@
       background: var(--ok);
       opacity: 1;
       box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+    .status-dot.blocked {
+      background: var(--crit);
+      opacity: 1;
+      box-shadow: 0 0 0 3px var(--crit-soft);
     }
     .status-dot.stale {
       background: var(--warn);
@@ -843,7 +848,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 8px 13px 10px;
+      padding: 6px 13px 7px;
       border-top: 1px solid var(--divider);
       background: var(--bg-chrome);
       font-size: 11px;
@@ -868,6 +873,8 @@
       background: var(--ok);
       flex-shrink: 0;
     }
+    .best-dot.warn { background: var(--warn); }
+    .best-dot.crit { background: var(--crit); }
     .best-hint strong {
       color: var(--text);
       font-weight: 600;
@@ -988,6 +995,7 @@
     .acct-options { grid-column: 4; grid-row: 1; padding: 0; width: 20px; height: 22px; border-radius: 5px; font: inherit; color: var(--text-secondary); background: transparent; border: 0; cursor: pointer; }
     .acct-options:hover, .acct-options:focus-visible { background: var(--surface-hover); color: var(--text); }
     .acct-notice { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+    .acct-notice.stale-note { color: var(--warn-text); }
     .acct-notice.renewal { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row.suggested { box-shadow: inset 2px 0 var(--ok); }
     .row.suggested .row-pill-btn { color: var(--ok-text); }
@@ -1083,6 +1091,8 @@
     let pendingLoginUrl = null;
     let activeFilter = 'all';
     let pendingDeleteId = null;
+    let lastReportedFitHeight = 0;
+    let fitHeightRaf = 0;
 
     const PROVIDER_ICONS = {
       codex: `<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="var(--accent-codex)" stroke-width="1.6"/><circle cx="8" cy="8" r="2" fill="var(--accent-codex)"/></svg>`,
@@ -1172,6 +1182,10 @@
         const val = input.value.trim();
         if (val && val !== currentName && window.pywebview?.api) {
           await window.pywebview.api.set_alias(accountId, val);
+          if (latestState?.accounts) {
+            const target = latestState.accounts.find(a => a.id === accountId);
+            if (target) target.label = val;
+          }
           showToast(`Renomeado para "${val}"`);
         }
         input.replaceWith(spanEl);
@@ -1328,8 +1342,8 @@
       if (blocked.length) {
         const windowLabel = blocked.length === 2 ? labels.join(' e ') : labels[blocked[0] === windows[0] ? 0 : 1];
         const limit = 'Limite atingido · ' + windowLabel;
-        const dates = blocked.map(w => Date.parse(w.reset_at));
-        const latest = new Date(Math.max(...dates));
+        const dates = blocked.map(w => Date.parse(w.reset_at)).filter(Number.isFinite);
+        const latest = dates.length ? new Date(Math.max(...dates)) : new Date(NaN);
         let note = 'Renovação sem horário';
         if (Number.isFinite(latest.getTime())) {
           const today = new Date();
@@ -1348,6 +1362,31 @@
         return {kind:'unknown', note:'Leitura incompleta'};
       }
       return {kind:'ready', score:100 - Math.max(...validWindows.map(w => w.used_percent))};
+    }
+
+    function scheduleFitHeight(state) {
+      if (!state || state.config?.compact || state.config?.only_free) return;
+      if (activeFilter !== 'all' || pendingLoginUrl) return;
+      if (!window.pywebview?.api?.fit_height) return;
+      cancelAnimationFrame(fitHeightRaf);
+      fitHeightRaf = requestAnimationFrame(() => {
+        const header = document.querySelector('.header');
+        const segWrap = document.querySelector('.seg-wrap');
+        const content = document.getElementById('content');
+        const footer = document.querySelector('.footer');
+        if (!header || !content || !footer) return;
+        const desired = Math.ceil(
+          header.offsetHeight +
+          (segWrap ? segWrap.offsetHeight : 0) +
+          content.scrollHeight +
+          footer.offsetHeight +
+          4
+        );
+        if (!Number.isFinite(desired) || desired < 200) return;
+        if (Math.abs(desired - lastReportedFitHeight) < 4) return;
+        lastReportedFitHeight = desired;
+        window.pywebview.api.fit_height(desired);
+      });
     }
 
     function positionMenu(menu, anchor) {
@@ -1533,8 +1572,12 @@
             const row = document.createElement('div');
             row.className = `row ${acct.stale ? 'stale' : ''}`;
 
-            const dotCls = acct.stale ? 'stale' : ((acct.is_active || acct.has_own_instance) ? 'active' : '');
             const info = status.get(acct.id);
+            const dotCls = acct.stale
+              ? 'stale'
+              : (info.kind === 'blocked'
+                ? 'blocked'
+                : ((info.kind === 'ready' || acct.is_active || acct.has_own_instance) ? 'active' : ''));
             const suggested = (g.key === 'codex' && acct === bestCodex) || (g.key === 'antigravity' && acct === rankedAg[0] && rankedAg.length > 1);
             row.classList.toggle('suggested', suggested);
             const tagHtml = acct.is_active && g.key === 'codex'
@@ -1542,8 +1585,21 @@
               : (acct.has_own_instance && g.key === 'codex' ? '<span class="tag active">T3</span>' : '');
             const savedCodex = g.key === 'codex' && !acct.is_active && !acct.has_own_instance;
             const canSwitch = savedCodex && info.kind === 'ready';
-            const subText = acct.status_note || acct.subtitle || '';
-            const notice = info.note || (suggested ? 'Maior saldo livre' : '');
+            const subText = acct.subtitle || '';
+            const notice = acct.stale
+              ? (acct.status_note || info.note)
+              : (info.note || (suggested ? 'Maior saldo livre' : ''));
+            const noticeCls = acct.stale
+              ? 'acct-notice stale-note'
+              : ('acct-notice' + (info.kind === 'blocked' ? ' renewal' : ''));
+            const has5h = Boolean(acct.window_5h && Number.isFinite(acct.window_5h.used_percent));
+            const hasWk = Boolean(acct.window_weekly && Number.isFinite(acct.window_weekly.used_percent));
+            const fallback5hTip = g.key === 'antigravity'
+              ? (hasWk ? 'Este plano usa apenas janela semanal' : 'Sem leitura para janela de 5h')
+              : '';
+            const fallbackWkTip = g.key === 'antigravity'
+              ? (has5h ? 'Este plano usa apenas janela de 5h' : 'Sem leitura para janela semanal')
+              : '';
             row.innerHTML = `
               <div class="acct-info">
                 <div class="acct-top">
@@ -1551,15 +1607,15 @@
                   <span class="acct-name" title="Duplo clique para renomear (${escapeHtml(acct.email || acct.id)})">${escapeHtml(acct.label)}</span>
                   ${tagHtml}
                 </div>
-                <div class="acct-sub-line">
+                ${subText ? `<div class="acct-sub-line">
                   <span class="acct-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</span>
-                </div>
+                </div>` : ''}
               </div>
-              ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--', g.key === 'antigravity' ? 'Esta conta usa apenas janela semanal' : '')}
-              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), '--', g.key === 'antigravity' ? 'Esta conta usa apenas janela de 5h' : '') : '<div aria-hidden="true"></div>'}
+              ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--', fallback5hTip)}
+              ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), '--', fallbackWkTip) : '<div aria-hidden="true"></div>'}
               <button class="acct-options" aria-label="Opções de ${escapeHtml(acct.label)}" title="Opções da conta" popovertarget="account-menu"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-user"/></svg></button>
               ${notice || canSwitch ? `<div class="acct-controls">
-                ${notice ? `<span class="acct-notice${info.kind === 'blocked' ? ' renewal' : ''}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}
+                ${notice ? `<span class="${noticeCls}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}
                 ${canSwitch ? '<button class="row-pill-btn" data-activate>Usar no Codex</button>' : ''}
               </div>` : ''}
             `;
@@ -1582,9 +1638,15 @@
               remove.querySelector('span').textContent = 'Remover conta';
               pendingDeleteId = null;
               remove.onclick = () => {
-                if (pendingDeleteId === acct.id) menu.hidePopover();
-                removeCodex(acct.id, acct.label);
-                remove.querySelector('span').textContent = 'Confirmar remoção';
+                const confirming = pendingDeleteId === acct.id;
+                if (confirming) {
+                  menu.hidePopover();
+                  removeCodex(acct.id, acct.label);
+                  remove.querySelector('span').textContent = 'Remover conta';
+                } else {
+                  removeCodex(acct.id, acct.label);
+                  remove.querySelector('span').textContent = 'Confirmar remoção';
+                }
               };
               document.getElementById('rename-account').onclick = () => {
                 menu.hidePopover();
@@ -1625,18 +1687,59 @@
       if (cancelBtn) cancelBtn.onclick = cancelCodexLogin;
 
       const bestText = document.getElementById('best-hint-text');
+      const bestDot = document.querySelector('.best-dot');
       if (bestText) {
+        const bestG = rankedAg[0] || null;
+        let dotState = 'ok';
+        let hint = 'Cotas por conta';
         if (activeFilter === 'antigravity') {
-          const bestG = rankedAg[0];
-          bestText.textContent = bestG
-            ? 'Maior saldo Gemini: ' + bestG.label + ' (' + Math.floor(status.get(bestG.id).score) + '% livres)'
-            : 'Sem saldo confirmado no Gemini';
+          if (bestG) {
+            hint = 'Maior saldo Gemini: ' + bestG.label + ' (' + Math.floor(status.get(bestG.id).score) + '% livres)';
+          } else {
+            dotState = 'warn';
+            hint = 'Sem saldo confirmado no Gemini';
+          }
+        } else if (activeFilter === 'codex') {
+          if (bestCodex) {
+            hint = 'Maior saldo Codex: ' + bestCodex.label + ' (' + Math.floor(status.get(bestCodex.id).score) + '% livres)';
+          } else {
+            dotState = 'warn';
+            hint = 'Sem saldo confirmado no Codex';
+          }
+        } else if (activeFilter !== 'all') {
+          const groupAccs = accounts.filter(a => a.provider === activeFilter);
+          const groupReady = groupAccs.filter(ready).sort((a, b) => status.get(b.id).score - status.get(a.id).score);
+          if (groupReady[0]) {
+            const top = groupReady[0];
+            hint = top.label + ' (' + Math.floor(status.get(top.id).score) + '% livres)';
+          } else if (groupAccs.length) {
+            const firstInfo = status.get(groupAccs[0].id);
+            dotState = firstInfo.kind === 'blocked' ? 'crit' : 'warn';
+            hint = firstInfo.note || 'Sem saldo disponível';
+          } else {
+            dotState = 'warn';
+            hint = 'Nenhuma conta detectada';
+          }
+        } else if (bestCodex && bestG) {
+          hint = 'Codex: ' + bestCodex.label + ' (' + Math.floor(status.get(bestCodex.id).score) + '%) · Gemini: ' + bestG.label + ' (' + Math.floor(status.get(bestG.id).score) + '%)';
         } else if (bestCodex) {
-          bestText.textContent = 'Maior saldo Codex: ' + bestCodex.label + ' (' + Math.floor(status.get(bestCodex.id).score) + '% livres)';
-        } else if (rankedAg[0]) {
-          bestText.textContent = 'Maior saldo Gemini: ' + rankedAg[0].label + ' (' + Math.floor(status.get(rankedAg[0].id).score) + '% livres)';
+          hint = 'Maior saldo Codex: ' + bestCodex.label + ' (' + Math.floor(status.get(bestCodex.id).score) + '% livres)';
+        } else if (bestG) {
+          hint = 'Maior saldo Gemini: ' + bestG.label + ' (' + Math.floor(status.get(bestG.id).score) + '% livres)';
         } else {
-          bestText.textContent = enabled.includes('codex') ? 'Sem saldo confirmado no Codex' : 'Cotas por conta';
+          const anyReady = accounts.filter(ready).sort((a, b) => status.get(b.id).score - status.get(a.id).score);
+          if (anyReady[0]) {
+            hint = 'Livre: ' + anyReady[0].label + ' (' + Math.floor(status.get(anyReady[0].id).score) + '%)';
+          } else {
+            dotState = accounts.some(a => status.get(a.id).kind === 'blocked') ? 'crit' : 'warn';
+            hint = 'Sem contas livres no momento';
+          }
+        }
+        bestText.textContent = hint;
+        bestText.title = hint;
+        if (bestDot) {
+          bestDot.classList.toggle('warn', dotState === 'warn');
+          bestDot.classList.toggle('crit', dotState === 'crit');
         }
       }
 
@@ -1644,6 +1747,8 @@
         const dt = new Date(state.updated_at);
         document.getElementById('updated-at').textContent = dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
       }
+
+      scheduleFitHeight(state);
     }
 
     async function refresh(force = false) {
@@ -1666,6 +1771,7 @@
     async function toggleCompact() {
       if (!window.pywebview?.api) return;
       const state = await window.pywebview.api.toggle_compact();
+      if (!state?.config?.compact) lastReportedFitHeight = 0;
       render(state);
     }
 
@@ -1686,7 +1792,11 @@
     });
     const accountMenu = document.getElementById('account-menu');
     accountMenu.addEventListener('toggle', () => {
-      if (!accountMenu.matches(':popover-open') && latestState) render(latestState);
+      if (!accountMenu.matches(':popover-open')) {
+        clearTimeout(window._delTimer);
+        pendingDeleteId = null;
+        if (latestState) render(latestState);
+      }
     });
     settings.addEventListener('click', () => settings.hidePopover());
     document.getElementById('btn-refresh').onclick = () => refresh(true);
