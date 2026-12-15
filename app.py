@@ -469,6 +469,12 @@ class JsApi:
     def set_alias(self, account_id: str, new_name: str):
         return self._ctrl.set_alias(account_id, new_name)
 
+    def toggle_hide_account(self, account_id: str):
+        return self._ctrl.toggle_hide_account(account_id)
+
+    def unhide_all_accounts(self):
+        return self._ctrl.unhide_all_accounts()
+
     def connect_new_codex_account(self):
         return self._ctrl.start_codex_login()
 
@@ -489,6 +495,9 @@ class JsApi:
 
     def remove_codex_account(self, account_id: str):
         return self._ctrl.remove_codex_account(account_id)
+
+    def redeem_codex_reset(self, account_id: str):
+        return self._ctrl.redeem_codex_reset(account_id)
 
     def hide_window(self):
         return self._ctrl.hide_window()
@@ -523,8 +532,15 @@ def _account_is_ready(acct: dict) -> bool:
     return has_5h
 
 
+def _visible_accounts(accounts: list, cfg: dict | None) -> list:
+    hidden = set((cfg or {}).get("hidden_accounts") or [])
+    if not hidden:
+        return list(accounts)
+    return [a for a in accounts if a.get("id") not in hidden]
+
+
 def _has_expired_blocked_window(state: dict | None) -> bool:
-    for acct in (state or {}).get("accounts") or []:
+    for acct in _visible_accounts((state or {}).get("accounts") or [], (state or {}).get("config")):
         if acct.get("stale") or not _account_is_blocked(acct):
             continue
         if acct.get("monthly_blocked") and providers._is_window_expired({"reset_at": acct.get("monthly_reset_at")}):
@@ -563,7 +579,7 @@ class WidgetController:
             pass
 
     def _check_reset_notifications(self, state: dict):
-        accounts = (state or {}).get("accounts") or []
+        accounts = _visible_accounts((state or {}).get("accounts") or [], self.cfg)
         now_blocked = {a["id"] for a in accounts if a.get("id") and not a.get("stale") and _account_is_blocked(a)}
         if self._prev_blocked is None:
             self._prev_blocked = now_blocked
@@ -591,7 +607,7 @@ class WidgetController:
             return COMPACT_W, COMPACT_H
         _, top, _, bottom = _get_work_area()
         max_h = max(EXPANDED_MIN_H, (bottom - top) - (MARGIN * 2))
-        accounts = (self.latest_state or {}).get("accounts") or []
+        accounts = _visible_accounts((self.latest_state or {}).get("accounts") or [], self.cfg)
         if self._fitted_height is not None and len(accounts) == self.last_account_count:
             h = max(EXPANDED_MIN_H, min(self._fitted_height, max_h))
             return EXPANDED_W, h
@@ -605,7 +621,7 @@ class WidgetController:
         return EXPANDED_W, max(EXPANDED_MIN_H, min(h, max_h))
 
     def _maybe_resize_for_accounts(self, state: dict):
-        count = len((state or {}).get("accounts") or [])
+        count = len(_visible_accounts((state or {}).get("accounts") or [], self.cfg))
         if count != self.last_account_count:
             self.last_account_count = count
             self._fitted_height = None
@@ -795,6 +811,35 @@ class WidgetController:
                         break
         return {"ok": True}
 
+    def toggle_hide_account(self, account_id: str):
+        self.cfg = providers.load_config()
+        clean_id = (account_id or "").strip()
+        hidden = list(self.cfg.get("hidden_accounts") or [])
+        if clean_id:
+            if clean_id in hidden:
+                hidden = [x for x in hidden if x != clean_id]
+            else:
+                hidden.append(clean_id)
+            self.cfg["hidden_accounts"] = hidden
+            self._save_cfg()
+        if self.latest_state:
+            self.latest_state["config"] = providers.public_config(self.cfg)
+            self._fitted_height = None
+            self._maybe_resize_for_accounts(self.latest_state)
+            return self._enrich_state(self.latest_state)
+        return self.get_state(False)
+
+    def unhide_all_accounts(self):
+        self.cfg = providers.load_config()
+        self.cfg["hidden_accounts"] = []
+        self._save_cfg()
+        if self.latest_state:
+            self.latest_state["config"] = providers.public_config(self.cfg)
+            self._fitted_height = None
+            self._maybe_resize_for_accounts(self.latest_state)
+            return self._enrich_state(self.latest_state)
+        return self.get_state(False)
+
     def start_codex_login(self):
         if "codex" not in providers.load_config()["enabled_providers"]:
             return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
@@ -830,6 +875,18 @@ class WidgetController:
         if "codex" not in providers.load_config()["enabled_providers"]:
             return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
         return providers.remove_codex_account(account_id)
+
+    def redeem_codex_reset(self, account_id: str):
+        if "codex" not in providers.load_config()["enabled_providers"]:
+            return {"ok": False, "error": "Ative o Codex no config.json primeiro"}
+        res = providers.redeem_codex_reset_credit(account_id)
+        if res.get("ok"):
+            try:
+                state = providers.collect_all(force=False)
+                self._push_to_ui(state)
+            except Exception:
+                pass
+        return res
 
     def hide_window(self):
         if self.window:

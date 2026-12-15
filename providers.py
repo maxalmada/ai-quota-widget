@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 
 HOME = pathlib.Path.home()
@@ -33,6 +34,8 @@ OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
 OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token"
 OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+OPENAI_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+OPENAI_RESET_CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -131,6 +134,7 @@ def default_config():
         "corner": "bottom-right",
         "pos": None,
         "aliases": {},
+        "hidden_accounts": [],
         "enabled_providers": [],
         "custom_providers": {},
     }
@@ -146,6 +150,17 @@ def load_config():
             cfg.update(saved)
         if not isinstance(cfg["aliases"], dict):
             cfg["aliases"] = {}
+        raw_hidden = cfg.get("hidden_accounts")
+        if not isinstance(raw_hidden, list):
+            cfg["hidden_accounts"] = []
+        else:
+            seen_hidden = set()
+            clean_hidden = []
+            for item in raw_hidden:
+                if isinstance(item, str) and item.strip() and item not in seen_hidden:
+                    seen_hidden.add(item)
+                    clean_hidden.append(item)
+            cfg["hidden_accounts"] = clean_hidden
         if not isinstance(cfg["enabled_providers"], list):
             cfg["enabled_providers"] = []
         if not isinstance(cfg["custom_providers"], dict):
@@ -621,6 +636,7 @@ def _fetch_one_codex(
                 "reset_at": _epoch_to_iso(sw.get("reset_at")),
                 "tooltip": f"Semanal: {sw.get('used_percent')}% usado",
             }
+        rc = data.get("rate_limit_reset_credits") or {}
         rec = {
             "id": uid,
             "raw_id": profile_key,
@@ -634,6 +650,8 @@ def _fetch_one_codex(
             "status_note": "",
             "window_5h": win5,
             "window_weekly": winw,
+            "reset_credits_available": int(rc.get("available_count") or 0),
+            "reset_credits_applicable": int(rc.get("applicable_available_count") or 0),
         }
         _cache_set_account(cache, uid, rec)
         return rec
@@ -913,6 +931,96 @@ def _remove_codex_account(uid: str) -> dict:
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e)[:120]}
+
+
+def redeem_codex_reset_credit(uid: str) -> dict:
+    """Consume one available Codex rate-limit reset credit for the given account."""
+    with _collect_lock:
+        return _redeem_codex_reset_credit(uid)
+
+
+def _redeem_codex_reset_credit(uid: str) -> dict:
+    raw_id = uid.removeprefix("codex:")
+    profiles, _ = _discover_codex_profiles()
+    entry = profiles.get(raw_id)
+    if not entry:
+        return {"ok": False, "error": "Perfil não encontrado"}
+    path, auth_data = entry
+    meta = _extract_codex_meta(auth_data)
+    now = time.time()
+    if meta.get("exp") and meta["exp"] - now < 120:
+        refreshed = _refresh_codex_token(path, auth_data)
+        if refreshed:
+            auth_data = refreshed
+            meta = _extract_codex_meta(auth_data)
+
+    def _headers(m: dict) -> dict:
+        hdrs = {
+            "Authorization": f"Bearer {m['access_token']}",
+            "User-Agent": "codex-cli",
+            "Accept": "application/json",
+            "OpenAI-Beta": "codex-1",
+            "originator": "Codex Desktop",
+        }
+        if m.get("account_id"):
+            hdrs["ChatGPT-Account-Id"] = m["account_id"]
+        return hdrs
+
+    def _call(url: str, method: str = "GET", payload: dict | None = None):
+        nonlocal auth_data, meta
+        try:
+            return _http_json(url, _headers(meta), method=method, payload=payload, timeout=20)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                refreshed = _refresh_codex_token(path, auth_data)
+                if refreshed:
+                    auth_data = refreshed
+                    meta = _extract_codex_meta(auth_data)
+                    return _http_json(url, _headers(meta), method=method, payload=payload, timeout=20)
+            raise
+
+    try:
+        _, credits_data = _call(OPENAI_RESET_CREDITS_URL, method="GET")
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"Erro ao consultar créditos (HTTP {e.code})"}
+    except Exception as e:
+        return {"ok": False, "error": f"Sem conexão ({str(e)[:80]})"}
+
+    avail = [c for c in (credits_data.get("credits") or []) if c.get("status") == "available"]
+    if not avail:
+        return {"ok": False, "error": "Nenhum reset disponível nesta conta"}
+
+    credit_id = avail[0].get("id")
+    if not credit_id:
+        return {"ok": False, "error": "Crédito inválido retornado pela API"}
+
+    try:
+        _, consume_res = _call(
+            OPENAI_RESET_CONSUME_URL,
+            method="POST",
+            payload={
+                "credit_id": credit_id,
+                "redeem_request_id": str(uuid.uuid4()),
+            },
+        )
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            detail = str(body.get("detail") or body.get("error") or "")[:120]
+        except Exception:
+            pass
+        return {"ok": False, "error": detail or f"Não foi possível aplicar reset (HTTP {e.code})"}
+    except Exception as e:
+        return {"ok": False, "error": f"Falha ao aplicar reset ({str(e)[:80]})"}
+
+    # Wait briefly so OpenAI's usage endpoint reflects the reset on the next fetch.
+    time.sleep(2.0)
+    return {
+        "ok": True,
+        "credit_id": credit_id,
+        "windows_reset": int((consume_res or {}).get("windows_reset") or 0),
+    }
 
 
 # ---------------------------------------------------------------------------

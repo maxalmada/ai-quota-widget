@@ -651,6 +651,15 @@
       border-color: var(--accent-codex);
       color: var(--ok-text);
     }
+    .row-pill-btn.confirm {
+      border-color: var(--crit-text);
+      background: var(--crit-soft);
+      color: var(--crit-text);
+    }
+    .row-pill-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
     .row-pill-btn:active { transform: scale(0.94); }
 
     .row-del-btn {
@@ -999,6 +1008,40 @@
     .acct-notice.renewal { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row.suggested { box-shadow: inset 2px 0 var(--ok); }
     .row.suggested .row-pill-btn { color: var(--ok-text); }
+    .row.hidden-acct { opacity: 0.6; }
+    .row.hidden-acct:hover { opacity: 0.92; }
+    .tag.muted {
+      background: var(--track);
+      color: var(--text-secondary);
+    }
+    .hidden-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .hidden-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .empty-hidden-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 18px 12px;
+      text-align: center;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation-duration: 0.01ms !important;
@@ -1076,10 +1119,15 @@
       <span>Iniciar com o Windows</span>
       <span class="menu-pill" id="startup-state">Inativo</span>
     </button>
+    <button id="btn-show-hidden" class="menu-toggle" role="menuitemcheckbox" aria-checked="false" hidden>
+      <span>Perfis ocultos</span>
+      <span class="menu-pill" id="hidden-state">0</span>
+    </button>
     <button id="btn-hide">Ocultar na bandeja</button>
   </div>
   <div popover id="account-menu" class="menu-panel">
     <button id="rename-account">Renomear</button>
+    <button id="toggle-hide-account">Ocultar perfil</button>
     <button id="remove-account"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-trash"/></svg><span>Remover conta</span></button>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1090,7 +1138,10 @@
     let isConnecting = false;
     let pendingLoginUrl = null;
     let activeFilter = 'all';
+    let showHidden = false;
     let pendingDeleteId = null;
+    let pendingResetId = null;
+    let resettingAccountId = null;
     let lastReportedFitHeight = 0;
     let fitHeightRaf = 0;
 
@@ -1233,6 +1284,39 @@
         refresh(false);
       } else {
         showToast(res?.error || 'Não foi possível remover');
+      }
+    }
+
+    async function redeemCodexReset(accountId, label) {
+      if (resettingAccountId) return;
+      if (pendingResetId !== accountId) {
+        pendingResetId = accountId;
+        render(latestState);
+        clearTimeout(window._resetTimer);
+        window._resetTimer = setTimeout(() => {
+          if (pendingResetId === accountId) {
+            pendingResetId = null;
+            render(latestState);
+          }
+        }, 4000);
+        return;
+      }
+      pendingResetId = null;
+      clearTimeout(window._resetTimer);
+      resettingAccountId = accountId;
+      render(latestState);
+      try {
+        if (!window.pywebview?.api) return;
+        const res = await window.pywebview.api.redeem_codex_reset(accountId);
+        if (res && res.ok) {
+          showToast(`Limite de "${label}" zerado!`);
+          refresh(false);
+        } else {
+          showToast(res?.error || 'Não foi possível aplicar o reset');
+        }
+      } finally {
+        resettingAccountId = null;
+        render(latestState);
       }
     }
 
@@ -1423,7 +1507,20 @@
 
       const onlyFree = Boolean(state.config?.only_free);
 
-      const accounts = state.accounts || [];
+      const allAccounts = state.accounts || [];
+      const hiddenSet = new Set(state.config?.hidden_accounts || []);
+      const visibleAccounts = allAccounts.filter(a => !hiddenSet.has(a.id));
+      const hiddenAccounts = allAccounts.filter(a => hiddenSet.has(a.id));
+      if (hiddenAccounts.length === 0) showHidden = false;
+
+      const hiddenBtn = document.getElementById('btn-show-hidden');
+      if (hiddenBtn) {
+        hiddenBtn.hidden = hiddenAccounts.length === 0;
+        hiddenBtn.setAttribute('aria-checked', String(showHidden));
+        document.getElementById('hidden-state').textContent = showHidden ? 'Mostrando' : String(hiddenAccounts.length);
+      }
+
+      const accounts = visibleAccounts;
       const nativeGroups = [
         {key:'codex', title:'ChatGPT / Codex', tab:'ChatGPT', short_label:'GPT'},
         {key:'antigravity', title:'Gemini AI Pro', tab:'Gemini', short_label:'GEM', optional_secondary:true},
@@ -1431,13 +1528,20 @@
         {key:'opencode', title:'OpenCode Go', tab:'Go', short_label:'GO'},
       ];
       const enabled = state.config?.enabled_providers ?? nativeGroups.map(g => g.key);
-      const allGroups = nativeGroups.filter(g => enabled.includes(g.key)).map(g => ({
+      const configuredGroups = nativeGroups.filter(g => enabled.includes(g.key)).map(g => ({
         ...g, primary_label:'5h', secondary_label:'Semanal',
       })).concat(state.custom_groups || []);
+      const allGroups = configuredGroups.filter(g => {
+        if (showHidden) return true;
+        const gVis = visibleAccounts.filter(a => a.provider === g.key).length;
+        const gHid = hiddenAccounts.filter(a => a.provider === g.key).length;
+        if (gVis === 0 && gHid > 0 && !(g.key === 'codex' && pendingLoginUrl)) return false;
+        return true;
+      });
       if (!allGroups.some(g => g.key === activeFilter)) activeFilter = 'all';
       renderFilters(allGroups);
-      const byKey = new Map(allGroups.map(g => [g.key, g]));
-      const status = new Map(accounts.map(a => [a.id, availability(a, byKey.get(a.provider))]));
+      const byKey = new Map(configuredGroups.map(g => [g.key, g]));
+      const status = new Map(allAccounts.map(a => [a.id, availability(a, byKey.get(a.provider))]));
       const ready = a => status.get(a.id).kind === 'ready';
       const rankedCodex = accounts.filter(a => a.provider === 'codex' && ready(a))
         .sort((a,b) => status.get(b.id).score - status.get(a.id).score);
@@ -1472,7 +1576,7 @@
       if (allGroups.length > 4) {
         compactEl.insertAdjacentHTML('beforeend', `<button class="c-pill" data-provider="all" title="Ver todos os provedores">+${allGroups.length - 3}</button>`);
       } else if (!allGroups.length) {
-        compactEl.innerHTML = '<button class="c-pill" data-provider="all">Configurar provedores</button>';
+        compactEl.innerHTML = `<button class="c-pill" data-provider="all">${hiddenAccounts.length ? 'Perfis ocultos (' + hiddenAccounts.length + ')' : 'Configurar provedores'}</button>`;
       }
       compactEl.onclick = event => {
         const btn = event.target.closest('[data-provider]');
@@ -1484,12 +1588,45 @@
       const visibleGroups = allGroups.filter(g => activeFilter === 'all' || g.key === activeFilter);
       const content = document.getElementById('content');
       content.innerHTML = '';
-      if (!allGroups.length) {
+      if (!configuredGroups.length) {
         content.innerHTML = '<p class="card-add-row">Edite o config.json para ativar os provedores ou adicionar uma fonte de cotas. Consulte o README para ver exemplos.</p>';
+      } else if (!showHidden && visibleAccounts.length === 0 && hiddenAccounts.length > 0) {
+        const box = document.createElement('div');
+        box.className = 'empty-hidden-box';
+        box.innerHTML = `
+          <span>${hiddenAccounts.length === 1 ? '1 perfil oculto' : hiddenAccounts.length + ' perfis ocultos'}</span>
+          <button class="row-pill-btn" id="btn-empty-show-hidden">Mostrar perfis ocultos</button>
+        `;
+        content.appendChild(box);
+        box.querySelector('#btn-empty-show-hidden').onclick = () => {
+          showHidden = true;
+          lastReportedFitHeight = 0;
+          render(latestState);
+        };
+      }
+
+      if (showHidden && hiddenAccounts.length > 0) {
+        const banner = document.createElement('div');
+        banner.className = 'hidden-banner';
+        banner.innerHTML = `
+          <span>Mostrando ${hiddenAccounts.length} ${hiddenAccounts.length === 1 ? 'perfil oculto' : 'perfis ocultos'}</span>
+          <div class="hidden-banner-actions">
+            <button class="row-pill-btn" id="btn-unhide-all">Mostrar todos</button>
+            <button class="row-pill-btn" id="btn-close-hidden">Fechar</button>
+          </div>
+        `;
+        content.appendChild(banner);
+        banner.querySelector('#btn-unhide-all').onclick = unhideAllAccounts;
+        banner.querySelector('#btn-close-hidden').onclick = () => {
+          showHidden = false;
+          lastReportedFitHeight = 0;
+          render(latestState);
+        };
       }
 
       visibleGroups.forEach(g => {
-        const allForGroup = accounts.filter(a => a.provider === g.key);
+        const allForGroup = visibleAccounts.filter(a => a.provider === g.key);
+        const hiddenForGroup = hiddenAccounts.filter(a => a.provider === g.key);
         const list = onlyFree ? allForGroup.filter(ready) : [...allForGroup];
         if (g.key === 'codex') {
           list.sort((a, b) => {
@@ -1512,12 +1649,17 @@
             return a.label.localeCompare(b.label);
           });
         }
+        if (showHidden && hiddenForGroup.length > 0) {
+          const sortedHidden = [...hiddenForGroup].sort((a, b) => a.label.localeCompare(b.label));
+          list.push(...sortedHidden);
+        }
         const sec = document.createElement('section');
         sec.className = 'section';
 
         const head = document.createElement('div');
         head.className = 'section-head';
-        const countLabel = onlyFree ? `${list.length}/${allForGroup.length}` : String(list.length);
+        const visibleInList = list.filter(a => !hiddenSet.has(a.id)).length;
+        const countLabel = onlyFree ? `${visibleInList}/${allForGroup.length}` : String(allForGroup.length);
         head.innerHTML = `
           <div class="section-title-wrap">
             <span class="provider-glyph" aria-hidden="true">${PROVIDER_ICONS[g.key] || GENERIC_PROVIDER_ICON}</span>
@@ -1569,8 +1711,9 @@
           card.appendChild(empty);
         } else {
           list.forEach(acct => {
+            const isHidden = hiddenSet.has(acct.id);
             const row = document.createElement('div');
-            row.className = `row ${acct.stale ? 'stale' : ''}`;
+            row.className = `row ${acct.stale ? 'stale' : ''} ${isHidden ? 'hidden-acct' : ''}`.trim();
 
             const info = status.get(acct.id);
             const dotCls = acct.stale
@@ -1578,13 +1721,22 @@
               : (info.kind === 'blocked'
                 ? 'blocked'
                 : ((info.kind === 'ready' || acct.is_active || acct.has_own_instance) ? 'active' : ''));
-            const suggested = (g.key === 'codex' && acct === bestCodex) || (g.key === 'antigravity' && acct === rankedAg[0] && rankedAg.length > 1);
+            const suggested = !isHidden && ((g.key === 'codex' && acct === bestCodex) || (g.key === 'antigravity' && acct === rankedAg[0] && rankedAg.length > 1));
             row.classList.toggle('suggested', suggested);
-            const tagHtml = acct.is_active && g.key === 'codex'
+            const baseTagHtml = acct.is_active && g.key === 'codex'
               ? '<span class="tag active">CLI</span>'
               : (acct.has_own_instance && g.key === 'codex' ? '<span class="tag active">T3</span>' : '');
+            const resetAvail = g.key === 'codex' ? Number(acct.reset_credits_available || 0) : 0;
+            const resetApplicable = g.key === 'codex' ? Number(acct.reset_credits_applicable || 0) : 0;
+            const resetTagHtml = (!isHidden && resetAvail > 0 && resetApplicable === 0)
+              ? `<span class="tag muted" title="${resetAvail} redefinição de limite guardada (ainda não elegível)">${resetAvail} reset</span>`
+              : '';
+            const tagHtml = baseTagHtml + resetTagHtml + (isHidden ? '<span class="tag muted">Oculto</span>' : '');
             const savedCodex = g.key === 'codex' && !acct.is_active && !acct.has_own_instance;
-            const canSwitch = savedCodex && info.kind === 'ready';
+            const canSwitch = !isHidden && savedCodex && info.kind === 'ready';
+            const canReset = !isHidden && !acct.stale && resetApplicable > 0;
+            const resetConfirming = pendingResetId === acct.id;
+            const isResetting = resettingAccountId === acct.id;
             const subText = acct.subtitle || '';
             const notice = acct.stale
               ? (acct.status_note || info.note)
@@ -1614,9 +1766,11 @@
               ${renderMeter(acct.window_5h, escapeHtml(g.primary_label), '--', fallback5hTip)}
               ${g.secondary_label ? renderMeter(acct.window_weekly, escapeHtml(g.secondary_label), '--', fallbackWkTip) : '<div aria-hidden="true"></div>'}
               <button class="acct-options" aria-label="Opções de ${escapeHtml(acct.label)}" title="Opções da conta" popovertarget="account-menu"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#quota-icon-user"/></svg></button>
-              ${notice || canSwitch ? `<div class="acct-controls">
+              ${notice || canSwitch || canReset || isHidden ? `<div class="acct-controls">
                 ${notice ? `<span class="${noticeCls}" title="${escapeHtml(notice)}">${escapeHtml(notice)}</span>` : ''}
+                ${canReset ? `<button class="row-pill-btn${resetConfirming ? ' confirm' : ''}" data-reset ${isResetting ? 'disabled' : ''} title="Usar redefinição de limite (zera janela 5h e semanal)">${isResetting ? 'Resetando...' : (resetConfirming ? 'Confirmar reset?' : `Reset (${resetApplicable})`)}</button>` : ''}
                 ${canSwitch ? '<button class="row-pill-btn" data-activate>Usar no Codex</button>' : ''}
+                ${isHidden ? '<button class="row-pill-btn" data-unhide>Mostrar</button>' : ''}
               </div>` : ''}
             `;
 
@@ -1628,6 +1782,20 @@
               useBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 activateCodex(acct.id, acct.label);
+              });
+            }
+            const resetBtn = row.querySelector('[data-reset]');
+            if (resetBtn) {
+              resetBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                redeemCodexReset(acct.id, acct.label);
+              });
+            }
+            const unhideBtn = row.querySelector('[data-unhide]');
+            if (unhideBtn) {
+              unhideBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                toggleHideAccount(acct.id, acct.label, false);
               });
             }
             row.querySelector('.acct-options').onclick = e => {
@@ -1647,6 +1815,12 @@
                   removeCodex(acct.id, acct.label);
                   remove.querySelector('span').textContent = 'Confirmar remoção';
                 }
+              };
+              const toggleHideBtn = document.getElementById('toggle-hide-account');
+              toggleHideBtn.textContent = isHidden ? 'Mostrar perfil' : 'Ocultar perfil';
+              toggleHideBtn.onclick = () => {
+                menu.hidePopover();
+                toggleHideAccount(acct.id, acct.label, !isHidden);
               };
               document.getElementById('rename-account').onclick = () => {
                 menu.hidePopover();
@@ -1768,6 +1942,23 @@
       }
     }
 
+    async function toggleHideAccount(accountId, label, willHide) {
+      if (!window.pywebview?.api) return;
+      const state = await window.pywebview.api.toggle_hide_account(accountId);
+      lastReportedFitHeight = 0;
+      render(state);
+      showToast(willHide ? `Perfil "${label}" ocultado` : `Perfil "${label}" visível novamente`);
+    }
+
+    async function unhideAllAccounts() {
+      if (!window.pywebview?.api) return;
+      showHidden = false;
+      const state = await window.pywebview.api.unhide_all_accounts();
+      lastReportedFitHeight = 0;
+      render(state);
+      showToast('Todos os perfis visíveis novamente');
+    }
+
     async function toggleCompact() {
       if (!window.pywebview?.api) return;
       const state = await window.pywebview.api.toggle_compact();
@@ -1834,6 +2025,11 @@
         return;
       }
       showToast(state.startup_enabled ? 'Inicialização com o Windows ativada' : 'Inicialização com o Windows desativada');
+    };
+    document.getElementById('btn-show-hidden').onclick = () => {
+      showHidden = !showHidden;
+      lastReportedFitHeight = 0;
+      if (latestState) render(latestState);
     };
     document.getElementById('btn-hide').onclick = async () => {
       if (!window.pywebview?.api) return;
